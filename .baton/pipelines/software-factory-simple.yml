@@ -1,5 +1,5 @@
 ---
-id: software-factory
+id: software-factory-simple
 steps:
 - id: build
   name: Implement and verify
