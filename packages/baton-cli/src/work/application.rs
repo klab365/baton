@@ -327,7 +327,7 @@ impl WorkApplication {
                                 "Shell handoff exceeds 16384 bytes".into(),
                             ));
                         }
-                        return Ok((outcome, summary, None, vec![]));
+                        return Ok((outcome, summary, None, vec![], None));
                     }
                     let agent = agent.ok_or("Current step has no configured agent")?;
                     if history_unavailable {
@@ -377,6 +377,7 @@ impl WorkApplication {
                     let mut report_retries = 0;
                     let mut loop_iterations = 0;
                     let mut trace = Vec::new();
+                    let mut usage = None;
                     loop {
                         if loop_iterations >= execution_step.max_attempts.unwrap_or(100) as usize {
                             return Err(StepFailure::Runtime(format!("Agent did not complete within {} iterations", loop_iterations)));
@@ -396,6 +397,7 @@ impl WorkApplication {
                             &cancelled,
                             &mut observer,
                         )?;
+                        usage = runtime.take_usage().or(usage);
                         trace.extend(runtime.take_trace());
                         let decision = runtime.take_decision();
                         if decision.as_ref().is_some_and(|decision| !decision.loop_complete) {
@@ -409,7 +411,7 @@ impl WorkApplication {
                             decision,
                         ) {
                             Ok((outcome, summary, structured_handoff)) => {
-                                break Ok((outcome, summary, structured_handoff, trace));
+                                break Ok((outcome, summary, structured_handoff, trace, usage));
                             }
                             Err(error) if report_retries < 2 => {
                                 report_retries += 1;
@@ -441,7 +443,7 @@ impl WorkApplication {
                     return serde_json::to_value(WorkProgress::from(current))
                         .map_err(|e| e.to_string());
                 }
-                let (outcome, summary, structured_handoff, trace) = match execution
+                let (outcome, summary, structured_handoff, trace, usage) = match execution
                     .and_then(|result| result)
                 {
                     Ok(result) => result,
@@ -520,6 +522,7 @@ impl WorkApplication {
                                 outcome,
                                 summary,
                                 structured_handoff,
+                                usage: usage.map(Box::new),
                             },
                             input: Some(recorded_input),
                             trace,
