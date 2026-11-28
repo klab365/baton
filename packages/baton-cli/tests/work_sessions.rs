@@ -75,6 +75,34 @@ fn submission(run: &Value, outcome: &str) -> Value {
 }
 
 #[tokio::test]
+async fn external_worker_submission_persists_reported_usage() {
+    let f = Fixture::new();
+    let app = f.app();
+    let run = f.start(&app, 10, json!([])).await;
+    let item = f
+        .call(&app, json!({"command":"next","id":run["id"]}))
+        .await
+        .unwrap();
+    let usage = json!({
+        "inputTokens":1200,"outputTokens":300,"cacheReadTokens":10,"cacheWriteTokens":0,
+        "estimatedCost":"0.02","currency":"USD","priceUnit":"perMillionTokens",
+        "coverage":"complete","priceSource":"models.dev","priceCheckedAt":"2026-11-28T00:00:00Z"
+    });
+    let completed = f
+        .call(
+            &app,
+            json!({"command":"submit","id":run["id"],"result":{
+                "revision":item["revision"],"stepId":item["step"]["id"],"attempt":item["attempt"],
+                "outcome":"completed","summary":"done","usage":usage
+            }}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(completed["steps"][0]["usage"]["inputTokens"], 1200);
+    assert_eq!(completed["steps"][0]["usage"]["estimatedCost"], "0.02");
+}
+
+#[tokio::test]
 async fn external_human_response_exposes_composed_handoff_to_next_worker() {
     let f = Fixture::new();
     let mut config = common::read_config(&f.path);

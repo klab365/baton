@@ -126,11 +126,32 @@ impl<R: AgentRuntime + ?Sized> AgentRuntime for CancellableRuntime<'_, R> {
             observer,
         )
     }
+    fn execute_pipeline_step_observing(
+        &mut self,
+        directory: &std::path::Path,
+        agent: &Agent,
+        input: &str,
+        allowed_outcomes: &[Outcome],
+        _cancelled: &dyn Fn() -> bool,
+        observer: &mut dyn FnMut(crate::ports::runtime::RuntimeObservation) -> Result<(), String>,
+    ) -> Result<String, String> {
+        self.runtime.execute_pipeline_step_observing(
+            directory,
+            agent,
+            input,
+            allowed_outcomes,
+            self.cancelled,
+            observer,
+        )
+    }
     fn take_decision(&mut self) -> Option<AgentDecision> {
         self.runtime.take_decision()
     }
     fn take_events(&mut self) -> Vec<String> {
         self.runtime.take_events()
+    }
+    fn take_usage(&mut self) -> Option<crate::domain::pipeline::ModelUsage> {
+        self.runtime.take_usage()
     }
     fn take_trace(&mut self) -> Vec<RunTraceEntry> {
         self.runtime.take_trace()
@@ -1244,6 +1265,8 @@ pub fn execute_graph(
             runtime,
             cancelled: &cancelled,
         };
+        let usage = std::cell::RefCell::new(None);
+        let completed_iteration_usage = std::cell::RefCell::new(None);
         let result = if history_unavailable {
             Err("Runtime does not support resuming this agent's session".to_owned())
         } else {
@@ -1263,25 +1286,51 @@ pub fn execute_graph(
                             return Err("Run cancelled".into());
                         }
                         let attempt_number = run.steps[index].attempt;
-                        let mut observer = |mut entry: RunTraceEntry| {
+                        let live_iteration_usage = std::cell::RefCell::new(None);
+                        let mut observer = |observation| {
                             let _lease =
                                 acquire_current_attempt_lease(repository, &run, index, &cancelled)?;
-                            entry.attempt = Some(attempt_number);
-                            let kind = entry.kind.clone();
-                            append_bounded_trace(&mut run, [entry]);
-                            publish(
-                                repository,
-                                &mut run,
-                                Some(format!("Observed runtime activity: {kind}")),
-                            )
+                            let message = match observation {
+                                crate::ports::runtime::RuntimeObservation::Trace(mut entry) => {
+                                    entry.attempt = Some(attempt_number);
+                                    let kind = entry.kind.clone();
+                                    append_bounded_trace(&mut run, [entry]);
+                                    format!("Observed runtime activity: {kind}")
+                                }
+                                crate::ports::runtime::RuntimeObservation::Usage(snapshot) => {
+                                    let snapshot = *snapshot;
+                                    *live_iteration_usage.borrow_mut() = Some(snapshot.clone());
+                                    let observed = match (
+                                        completed_iteration_usage.borrow().clone(),
+                                        live_iteration_usage.borrow().clone(),
+                                    ) {
+                                        (Some(previous), Some(next)) => {
+                                            crate::domain::pipeline::merge_model_usage(
+                                                previous, next,
+                                            )
+                                        }
+                                        (_, Some(next)) => next,
+                                        (Some(previous), None) => previous,
+                                        (None, None) => {
+                                            return Err("Missing model usage snapshot".into());
+                                        }
+                                    };
+                                    *usage.borrow_mut() = Some(observed.clone());
+                                    run.steps[index].usage = Some(observed);
+                                    "Observed model usage".to_owned()
+                                }
+                            };
+                            publish(repository, &mut run, Some(message))
                         };
-                        observer(RunTraceEntry {
-                            attempt: Some(attempt_number),
-                            occurred_at: utc_now(),
-                            kind: "ralphIteration".into(),
-                            content: format!("Ralph loop {iteration}/{max_iterations}"),
-                        })?;
-                        let output = guarded.execute_pipeline_step_observed(
+                        observer(crate::ports::runtime::RuntimeObservation::Trace(
+                            RunTraceEntry {
+                                attempt: Some(attempt_number),
+                                occurred_at: utc_now(),
+                                kind: "ralphIteration".into(),
+                                content: format!("Ralph loop {iteration}/{max_iterations}"),
+                            },
+                        ))?;
+                        let output = guarded.execute_pipeline_step_observing(
                             &worktree_path,
                             &assigned,
                             iteration_input,
@@ -1289,6 +1338,17 @@ pub fn execute_graph(
                             &cancelled,
                             &mut observer,
                         )?;
+                        if let Some(next) = guarded.take_usage() {
+                            let previous = completed_iteration_usage.borrow_mut().take();
+                            let combined = match previous {
+                                Some(previous) => {
+                                    crate::domain::pipeline::merge_model_usage(previous, next)
+                                }
+                                None => next,
+                            };
+                            *completed_iteration_usage.borrow_mut() = Some(combined.clone());
+                            *usage.borrow_mut() = Some(combined);
+                        }
                         Ok((output, guarded.take_decision()))
                     });
                 let (output, decision) = match loop_result {
@@ -1328,6 +1388,7 @@ pub fn execute_graph(
                 }
             }
         };
+        let usage = usage.into_inner();
         let mut trace = runtime.take_trace();
         for entry in &mut trace {
             entry.attempt = Some(run.steps[index].attempt);
@@ -1356,6 +1417,9 @@ pub fn execute_graph(
         let mut loop_message = None;
         match result {
             Ok((outcome, output, structured_handoff)) => {
+                if usage.is_some() {
+                    run.steps[index].usage = usage;
+                }
                 run.steps[index].structured_handoff = structured_handoff;
                 run.steps[index].status = Status::Succeeded;
                 run.handoff = Some(output.clone());
@@ -1385,6 +1449,9 @@ pub fn execute_graph(
                 }
             }
             Err(error) => {
+                if usage.is_some() {
+                    run.steps[index].usage = usage;
+                }
                 run.steps[index].status = Status::Failed;
                 run.steps[index].error = Some(error.chars().take(4096).collect());
                 run.status = Status::Failed;

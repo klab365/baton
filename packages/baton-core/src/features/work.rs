@@ -986,6 +986,7 @@ async fn submit_work_handler(
             result.summary,
             result.structured_handoff,
         )?;
+        run.steps[index].usage = result.usage.map(|usage| *usage);
         if repeated {
             publish(
                 resources.runs.as_ref(),

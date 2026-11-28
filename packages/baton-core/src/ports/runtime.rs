@@ -16,6 +16,13 @@ pub struct AgentDecision {
     pub structured_handoff: Option<crate::domain::pipeline::StructuredHandoff>,
 }
 
+/// Sanitized runtime observation independent of the bounded activity trace.
+#[derive(Debug, Clone)]
+pub enum RuntimeObservation {
+    Trace(RunTraceEntry),
+    Usage(Box<crate::domain::pipeline::ModelUsage>),
+}
+
 /// Executes one pipeline agent step. Implementations may expose the optional
 /// pipeline outcome control tool when `allowed_outcomes` is non-empty.
 pub trait AgentRuntime: Send {
@@ -80,11 +87,39 @@ pub trait AgentRuntime: Send {
         _observer: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
     ) -> Result<String, String>;
 
+    /// Executes a step and forwards typed usage independently from activity traces.
+    /// Legacy runtimes inherit the trace-only behavior and report final usage on completion.
+    fn execute_pipeline_step_observing(
+        &mut self,
+        directory: &std::path::Path,
+        agent: &Agent,
+        input: &str,
+        allowed_outcomes: &[Outcome],
+        cancelled: &dyn Fn() -> bool,
+        observer: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+    ) -> Result<String, String> {
+        let mut trace_observer = |entry| observer(RuntimeObservation::Trace(entry));
+        self.execute_pipeline_step_observed(
+            directory,
+            agent,
+            input,
+            allowed_outcomes,
+            cancelled,
+            &mut trace_observer,
+        )
+    }
+
     /// Takes the structured decision reported by the last pipeline step, if any.
     fn take_decision(&mut self) -> Option<AgentDecision>;
 
     /// Sanitized metadata only; never raw runtime diagnostics or authentication data.
     fn take_events(&mut self) -> Vec<String>;
+
+    /// Provider-reported usage from the most recent pipeline attempt, when available.
+    /// Implementations must return `None` rather than fabricated zeroes when unsupported.
+    fn take_usage(&mut self) -> Option<crate::domain::pipeline::ModelUsage> {
+        None
+    }
 
     /// Complete sanitized transcript captured by the runtime, including messages
     /// and tool activity where the runtime exposes it.
