@@ -39,7 +39,7 @@ steps:
     Do not modify files.
   transitions:
   - outcome: approved
-    to: commit
+    to: null
   - outcome: revise_build
     to: build
   type: agent
