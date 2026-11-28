@@ -1,6 +1,88 @@
 use super::StepRun;
 use serde_json::{Value, json};
 
+pub fn merge_model_usage(
+    mut previous: super::ModelUsage,
+    next: super::ModelUsage,
+) -> super::ModelUsage {
+    let sum =
+        |left: Option<u64>, right: Option<u64>| left.zip(right).and_then(|(a, b)| a.checked_add(b));
+    let prices_match = previous.price_source == next.price_source
+        && previous.currency == next.currency
+        && previous.price_unit == next.price_unit
+        && previous.price_snapshot == next.price_snapshot
+        && previous.input_price == next.input_price
+        && previous.output_price == next.output_price
+        && previous.cache_read_price == next.cache_read_price
+        && previous.cache_write_price == next.cache_write_price;
+    let cost = if prices_match
+        && previous.coverage.as_deref() == Some("complete")
+        && next.coverage.as_deref() == Some("complete")
+    {
+        previous
+            .estimated_cost
+            .as_deref()
+            .zip(next.estimated_cost.as_deref())
+            .and_then(|(left, right)| add_decimal_costs(left, right))
+    } else {
+        None
+    };
+    previous.input_tokens = sum(previous.input_tokens, next.input_tokens);
+    previous.output_tokens = sum(previous.output_tokens, next.output_tokens);
+    previous.cache_read_tokens = sum(previous.cache_read_tokens, next.cache_read_tokens);
+    previous.cache_write_tokens = sum(previous.cache_write_tokens, next.cache_write_tokens);
+    previous.estimated_cost = cost;
+    previous.price_checked_at = next.price_checked_at;
+    previous.coverage = Some(
+        if previous.estimated_cost.is_some() {
+            "complete"
+        } else {
+            "partial"
+        }
+        .into(),
+    );
+    if !prices_match {
+        previous.price_source = None;
+        previous.price_checked_at = None;
+        previous.price_snapshot = None;
+        previous.input_price = None;
+        previous.output_price = None;
+        previous.cache_read_price = None;
+        previous.cache_write_price = None;
+    }
+    previous
+}
+
+fn add_decimal_costs(left: &str, right: &str) -> Option<String> {
+    fn parse(value: &str) -> Option<(u128, usize)> {
+        let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+        if whole.is_empty()
+            || !whole.bytes().all(|byte| byte.is_ascii_digit())
+            || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        Some((format!("{whole}{fraction}").parse().ok()?, fraction.len()))
+    }
+    let (left, left_scale) = parse(left)?;
+    let (right, right_scale) = parse(right)?;
+    let scale = left_scale.max(right_scale);
+    let left = left.checked_mul(10u128.checked_pow((scale - left_scale) as u32)?)?;
+    let right = right.checked_mul(10u128.checked_pow((scale - right_scale) as u32)?)?;
+    let total = left.checked_add(right)?;
+    if scale == 0 {
+        return Some(total.to_string());
+    }
+    let digits = format!("{total:0>width$}", width = scale + 1);
+    let split = digits.len() - scale;
+    let fraction = digits[split..].trim_end_matches('0');
+    Some(if fraction.is_empty() {
+        digits[..split].to_string()
+    } else {
+        format!("{}.{}", &digits[..split], fraction)
+    })
+}
+
 /// Totals estimates only when every persisted attempt has a complete comparable cost.
 pub fn usage_summary(steps: &[StepRun]) -> Value {
     let unavailable =

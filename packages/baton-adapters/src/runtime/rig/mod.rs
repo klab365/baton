@@ -236,12 +236,9 @@ mod thinking_tests {
 #[cfg(test)]
 mod injected_execution_tests {
     use super::{RigAgentContext, RigRuntime};
-    use baton_core::domain::{
-        pipeline::RunTraceEntry,
-        project::{Agent, Outcome},
-    };
+    use baton_core::domain::project::{Agent, Outcome};
     use rig::{
-        completion::{Effort, Reasoning},
+        completion::{Effort, Reasoning, Usage},
         serve::{ErasedHandler, adapters::ModelAdapter},
         test_utils::{MockCompletionModel, MockStreamEvent},
     };
@@ -257,7 +254,7 @@ mod injected_execution_tests {
             "thinkingLevel":"low"
         }))
         .unwrap();
-        let mut observer = |_entry: RunTraceEntry| Ok(());
+        let mut observer = |_entry: baton_core::ports::runtime::RuntimeObservation| Ok(());
         let result = RigRuntime::execute(
             root.path(),
             &agent,
@@ -292,7 +289,7 @@ mod injected_execution_tests {
         let mock = MockCompletionModel::from_stream_turns((1..=3).map(|turn| {
             vec![
                 MockStreamEvent::text(format!("response {turn}")),
-                MockStreamEvent::final_response_with_default_usage(),
+                MockStreamEvent::final_response(Usage::new().input_tokens(10).output_tokens(2)),
             ]
         }));
         let agent: Agent = serde_json::from_value(serde_json::json!({
@@ -301,7 +298,11 @@ mod injected_execution_tests {
             "thinkingLevel":"off"
         }))
         .unwrap();
-        let mut observer = |_entry: RunTraceEntry| Ok(());
+        let mut observations = Vec::new();
+        let mut observer = |entry| {
+            observations.push(entry);
+            Ok(())
+        };
         let result = RigRuntime::execute(
             root.path(),
             &agent,
@@ -323,6 +324,13 @@ mod injected_execution_tests {
         )
         .unwrap_or_else(|error| panic!("{error}"));
         assert!(result.0.contains("response"), "{}", result.0);
+        assert!(
+            observations.iter().any(|observation| matches!(
+                observation,
+                baton_core::ports::runtime::RuntimeObservation::Usage(_)
+            )),
+            "{observations:?}"
+        );
         let requests = mock.requests();
         assert!(!requests.is_empty());
         assert!(
@@ -360,7 +368,7 @@ mod injected_execution_tests {
             (true, "second", &agent, "response 2", 2),
             (true, "legacy", &legacy_agent, "response 3", 3),
         ] {
-            let mut observer = |_entry: RunTraceEntry| Ok(());
+            let mut observer = |_entry: baton_core::ports::runtime::RuntimeObservation| Ok(());
             let result = RigRuntime::execute(
                 root.path(),
                 current_agent,
@@ -404,7 +412,8 @@ pub struct RigAgentContext<'a> {
     pub structured_history: &'a [StructuredHandoffAttempt],
     pub credential: Option<(baton_core::domain::credentials::Credential, Option<String>)>,
     pub auth_store_dir: Option<std::path::PathBuf>,
-    pub observer: &'a mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
+    pub observer:
+        &'a mut dyn FnMut(baton_core::ports::runtime::RuntimeObservation) -> Result<(), String>,
     pub handler_override: Option<ErasedHandler>,
 }
 type RigExecutionResult = Result<
@@ -787,7 +796,9 @@ impl RigRuntime {
             })
             .to_string(),
         };
-        (agent_context.observer)(setup_trace.clone())?;
+        (agent_context.observer)(baton_core::ports::runtime::RuntimeObservation::Trace(
+            setup_trace.clone(),
+        ))?;
         let world = app.world_mut();
         let agents = world
             .query_filtered::<Entity, (With<Agent>, Without<SpawnedBy>)>()
@@ -860,7 +871,21 @@ impl RigRuntime {
             drop(activities);
             sort_trace_entries(&mut observed);
             for entry in observed {
-                (agent_context.observer)(entry)?;
+                (agent_context.observer)(baton_core::ports::runtime::RuntimeObservation::Trace(
+                    entry,
+                ))?;
+            }
+            if let Some(usage) = app
+                .world_mut()
+                .resource_mut::<UsageAccumulator>()
+                .take_snapshot()
+            {
+                let usage = price_usage(Some(usage), &model_config.provider, &model_config.model);
+                if let Some(usage) = usage {
+                    (agent_context.observer)(
+                        baton_core::ports::runtime::RuntimeObservation::Usage(Box::new(usage)),
+                    )?;
+                }
             }
             if let Some(outcome) = app.world_mut().resource_mut::<Completed>().0.take() {
                 if let Some(failure) = app

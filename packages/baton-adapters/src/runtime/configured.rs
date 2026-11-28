@@ -27,6 +27,7 @@ pub struct ConfiguredRuntime {
     fake: super::FakeRuntime,
     pub(super) decision: Option<AgentDecision>,
     pub(super) trace: Vec<RunTraceEntry>,
+    usage: Option<baton_core::domain::pipeline::ModelUsage>,
     credentials: Arc<dyn baton_core::ports::credentials::CredentialRepository>,
     pub(super) auth_root: std::path::PathBuf,
     _credential_leases: Option<Box<dyn baton_core::ports::credentials::CredentialLease>>,
@@ -47,6 +48,7 @@ impl ConfiguredRuntime {
             fake: super::FakeRuntime::default(),
             decision: None,
             trace: Vec::new(),
+            usage: None,
             credentials,
             auth_root,
             _credential_leases: None,
@@ -182,8 +184,33 @@ impl AgentRuntime for ConfiguredRuntime {
         cancelled: &dyn Fn() -> bool,
         observer: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
     ) -> Result<String, String> {
+        let mut event_observer = |event| match event {
+            baton_core::ports::runtime::RuntimeObservation::Trace(entry) => observer(entry),
+            baton_core::ports::runtime::RuntimeObservation::Usage(_) => Ok(()),
+        };
+        self.execute_pipeline_step_observing(
+            directory,
+            agent,
+            input,
+            allowed_outcomes,
+            cancelled,
+            &mut event_observer,
+        )
+    }
+    fn execute_pipeline_step_observing(
+        &mut self,
+        directory: &Path,
+        agent: &Agent,
+        input: &str,
+        allowed_outcomes: &[Outcome],
+        cancelled: &dyn Fn() -> bool,
+        observer: &mut dyn FnMut(
+            baton_core::ports::runtime::RuntimeObservation,
+        ) -> Result<(), String>,
+    ) -> Result<String, String> {
         self.decision = None;
         self.trace.clear();
+        self.usage = None;
         let resolved = baton_core::features::skills::resolve(agent, &self.skills)?;
         let agent = &resolved;
         if agent.thinking_level.is_some() && !supports_thinking_level(agent) {
@@ -200,7 +227,7 @@ impl AgentRuntime for ConfiguredRuntime {
                 } else {
                     None
                 };
-                let (output, decision, trace) = super::rig::RigRuntime::execute(
+                let (output, decision, trace, usage) = super::rig::RigRuntime::execute(
                     directory,
                     agent,
                     &self.skills,
@@ -224,26 +251,37 @@ impl AgentRuntime for ConfiguredRuntime {
                 )?;
                 self.decision = decision;
                 self.trace = trace;
+                self.usage = usage;
                 Ok(output)
             }
             RuntimeKind::Fake => {
                 self.fake
                     .set_structured_handoff_required(self.structured_handoff_required);
-                let output = self
-                    .fake
-                    .execute_cancellable(directory, agent, input, cancelled)?;
+                let output = self.fake.execute_pipeline_step_observing(
+                    directory,
+                    agent,
+                    input,
+                    allowed_outcomes,
+                    cancelled,
+                    observer,
+                )?;
                 self.decision = self.fake.take_decision();
+                self.usage = self.fake.take_usage();
                 Ok(output)
             }
-            RuntimeKind::Pi => super::pi::execute(
-                self,
-                directory,
-                agent,
-                input,
-                allowed_outcomes,
-                cancelled,
-                observer,
-            ),
+            RuntimeKind::Pi => {
+                let mut trace_observer =
+                    |entry| observer(baton_core::ports::runtime::RuntimeObservation::Trace(entry));
+                super::pi::execute(
+                    self,
+                    directory,
+                    agent,
+                    input,
+                    allowed_outcomes,
+                    cancelled,
+                    &mut trace_observer,
+                )
+            }
         }
     }
     fn take_decision(&mut self) -> Option<AgentDecision> {
@@ -251,6 +289,9 @@ impl AgentRuntime for ConfiguredRuntime {
     }
     fn take_trace(&mut self) -> Vec<RunTraceEntry> {
         std::mem::take(&mut self.trace)
+    }
+    fn take_usage(&mut self) -> Option<baton_core::domain::pipeline::ModelUsage> {
+        self.usage.take()
     }
 }
 

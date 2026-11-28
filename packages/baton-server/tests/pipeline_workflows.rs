@@ -79,6 +79,7 @@ struct Script {
     omit_structured_handoff_on_call: Option<usize>,
     omit_outcome: bool,
     emit_observed_activity: bool,
+    usage_probe: Option<PathBuf>,
     no_session: bool,
 }
 impl Script {
@@ -264,6 +265,41 @@ impl AgentRuntime for Script {
         }
         self.execute_pipeline_step(directory, agent, input, allowed_outcomes, cancelled)
     }
+    fn execute_pipeline_step_observing(
+        &mut self,
+        directory: &Path,
+        agent: &Agent,
+        input: &str,
+        allowed_outcomes: &[Outcome],
+        cancelled: &dyn Fn() -> bool,
+        observer: &mut dyn FnMut(
+            baton_core::ports::runtime::RuntimeObservation,
+        ) -> Result<(), String>,
+    ) -> Result<String, String> {
+        let usage = serde_json::from_value(serde_json::json!({
+            "inputTokens": 17, "outputTokens": 4, "coverage": "partial"
+        }))
+        .map_err(|error| error.to_string())?;
+        observer(baton_core::ports::runtime::RuntimeObservation::Usage(
+            Box::new(usage),
+        ))?;
+        if let Some(path) = self.usage_probe.take() {
+            let run =
+                FilesystemRunRepository(path).load(self.run_ids.last().ok_or("Missing run id")?)?;
+            assert_eq!(run.status, Status::Running);
+            assert_eq!(run.steps[0].usage.as_ref().unwrap().input_tokens, Some(17));
+        }
+        let mut trace_observer =
+            |entry| observer(baton_core::ports::runtime::RuntimeObservation::Trace(entry));
+        self.execute_pipeline_step_observed(
+            directory,
+            agent,
+            input,
+            allowed_outcomes,
+            cancelled,
+            &mut trace_observer,
+        )
+    }
     fn take_decision(&mut self) -> Option<AgentDecision> {
         self.decision.take()
     }
@@ -327,6 +363,25 @@ fn software_factory_config() -> ProjectConfig {
     value["agents"] = serde_json::Value::Array(agents);
     value["pipelines"][0]["steps"] = serde_json::Value::Array(steps);
     parse_config(&value.to_string()).unwrap()
+}
+
+#[test]
+fn live_model_usage_is_saved_while_the_runtime_step_is_still_running() {
+    let fixture = Fixture::new();
+    let mut runtime = Script::new(&["Plan", "Build", APPROVED, APPROVED]);
+    runtime.usage_probe = Some(fixture.0.clone());
+    let run = start_pipeline(
+        &config(),
+        "draft",
+        "task",
+        "live-usage",
+        &mut runtime,
+        &fixture.repo(),
+    )
+    .unwrap();
+
+    assert_eq!(run.status, Status::WaitingHuman);
+    assert_eq!(run.steps[0].usage.as_ref().unwrap().input_tokens, Some(17));
 }
 
 #[test]

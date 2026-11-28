@@ -8,17 +8,31 @@ pub(crate) struct UsageAccumulator {
     cache_read: Option<u64>,
     cache_write: Option<u64>,
     overflowed: bool,
+    changed: bool,
 }
 
 impl UsageAccumulator {
     pub(crate) fn record(&mut self, usage: &rig::completion::Usage) {
+        let before = (self.input, self.output, self.cache_read, self.cache_write);
         self.overflowed |= add(&mut self.input, usage.input_tokens);
         self.overflowed |= add(&mut self.output, usage.output_tokens);
         self.overflowed |= add(&mut self.cache_read, usage.cached_input_tokens);
         self.overflowed |= add(&mut self.cache_write, usage.cache_creation_input_tokens);
+        self.changed |= before != (self.input, self.output, self.cache_read, self.cache_write);
+    }
+
+    pub(crate) fn take_snapshot(&mut self) -> Option<ModelUsage> {
+        if !std::mem::take(&mut self.changed) {
+            return None;
+        }
+        self.snapshot()
     }
 
     pub(crate) fn finish(&self) -> Option<ModelUsage> {
+        self.snapshot()
+    }
+
+    fn snapshot(&self) -> Option<ModelUsage> {
         if self.overflowed
             || (self.input.is_none()
                 && self.output.is_none()
@@ -85,6 +99,19 @@ mod tests {
         assert_eq!(usage.output_tokens, Some(3));
         assert_eq!(usage.cache_read_tokens, Some(3));
         assert_eq!(usage.cache_write_tokens, Some(2));
+    }
+
+    #[test]
+    fn emits_one_cumulative_snapshot_after_each_reported_turn() {
+        let mut usage = UsageAccumulator::default();
+        usage.record(&Usage::new().input_tokens(10).output_tokens(2));
+        let first = usage.take_snapshot().unwrap();
+        assert_eq!(first.input_tokens, Some(10));
+        assert!(usage.take_snapshot().is_none());
+        usage.record(&Usage::new().input_tokens(7).output_tokens(1));
+        let second = usage.take_snapshot().unwrap();
+        assert_eq!(second.input_tokens, Some(17));
+        assert_eq!(second.output_tokens, Some(3));
     }
 
     #[test]
