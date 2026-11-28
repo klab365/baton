@@ -18,14 +18,14 @@ impl Fixture {
                 "agents": [{"id":"worker", "systemPrompt":"Follow the original issue and its acceptance criteria", "skillIds":[]}],
                 "pipelines": [{"id":"factory", "steps":[
                     {"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "transitions":[
-                        {"outcome":"revise_build", "to":"build"},
+                        {"outcome":"revise", "to":"build"},
                         {"outcome":"completed", "to":"review"}
                     ]},
                     {"id":"review", "name":"Review", "type":"agent", "agentId":"worker", "transitions":[
-                        {"outcome":"approved", "to":"human"},
-                        {"outcome":"revise_build", "to":"build"}
+                        {"outcome":"completed", "to":"human"},
+                        {"outcome":"revise", "to":"build"}
                     ]},
-                    {"id":"human", "name":"Human decision", "type":"human"}
+                    {"id":"human", "name":"Human decision", "type":"human", "transitions":[{"outcome":"approved", "to":null}, {"outcome":"failed", "to":null}, {"outcome":"completed", "to":null}]}
                 ]}]
             }),
         );
@@ -80,7 +80,7 @@ async fn external_human_response_exposes_composed_handoff_to_next_worker() {
     let mut config = common::read_config(&f.path);
     config["pipelines"][0]["steps"] = json!([
         {"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "transitions":[{"outcome":"blocked","to":"help"},{"outcome":"completed","to":null}]},
-        {"id":"help", "name":"Help", "type":"human", "transitions":[{"outcome":"responded","to":"build"}]}
+        {"id":"help", "name":"Help", "type":"human", "transitions":[{"outcome":"completed","to":"build"}]}
     ]);
     common::write_config(&f.path, &config);
     let app = f.app();
@@ -104,7 +104,7 @@ async fn external_human_response_exposes_composed_handoff_to_next_worker() {
     assert_eq!(unchanged, blocked);
     let oversized = "x".repeat(16_385);
     let invalid = json!({"command":"respond","id":run["id"],"action":{
-        "revision":blocked["session"]["revision"],"stepId":"help","attempt":human_attempt,"outcome":"responded","response":oversized
+        "revision":blocked["session"]["revision"],"stepId":"help","attempt":human_attempt,"outcome":"completed","response":oversized
     }});
     assert!(f.call(&app, invalid).await.is_err());
     assert_eq!(
@@ -114,7 +114,7 @@ async fn external_human_response_exposes_composed_handoff_to_next_worker() {
         blocked
     );
     let human = f.call(&app, json!({"command":"respond","id":run["id"],"action":{
-        "revision":blocked["session"]["revision"],"stepId":"help","attempt":human_attempt,"outcome":"responded","response":"use cached artifact"
+        "revision":blocked["session"]["revision"],"stepId":"help","attempt":human_attempt,"outcome":"completed","response":"use cached artifact"
     }})).await.unwrap();
     let next = f
         .call(&app, json!({"command":"next","id":run["id"]}))
@@ -161,7 +161,7 @@ async fn external_human_response_exposes_composed_handoff_to_next_worker() {
     );
     let attempt = blocked_again["steps"].as_array().unwrap().last().unwrap()["attempt"].clone();
     f.call(&app, json!({"command":"respond","id":run["id"],"action":{
-        "revision":blocked_again["session"]["revision"],"stepId":"help","attempt":attempt,"outcome":"responded","response":"correction: use fresh artifact"
+        "revision":blocked_again["session"]["revision"],"stepId":"help","attempt":attempt,"outcome":"completed","response":"correction: use fresh artifact"
     }})).await.unwrap();
     drop(app);
     let app = f.app();
@@ -310,7 +310,8 @@ async fn execute_runs_configured_agent_in_existing_workspace() {
     let f = Fixture::new();
     let mut config = common::read_config(&f.path);
     config["agents"][0]["provider"] = json!("fake");
-    config["pipelines"][0]["steps"][0]["transitions"] = json!([]);
+    config["pipelines"][0]["steps"][0]["transitions"] =
+        json!([{"outcome":"completed", "to":"review"}]);
     config["pipelines"][0]["steps"][0]["prompt"] = json!("CLI-specific step prompt");
     config["pipelines"][0]["steps"][0]["includeTask"] = json!(true);
     common::write_config(&f.path, &config);
@@ -380,7 +381,7 @@ async fn execute_command_steps_record_success_and_failure() {
             &f.path,
             &json!({
                 "schemaVersion": 7, "agents": [],
-                "pipelines": [{"id":"factory", "steps":[{"id":"check", "name":"Check", "type":"shell", "command":command}]}]
+                "pipelines": [{"id":"factory", "steps":[{"id":"check", "name":"Check", "type":"shell", "command":command, "transitions":[{"outcome":"completed", "to":null}, {"outcome":"failed", "to":null}]}]}]
             }),
         );
         let app = f.app();
@@ -406,7 +407,7 @@ async fn running_step_allows_status_and_cancellation() {
         &f.path,
         &json!({
             "schemaVersion": 7, "agents": [],
-            "pipelines": [{"id":"factory", "steps":[{"id":"check", "name":"Check", "type":"shell", "command":"touch started; sleep 30; touch finished"}]}]
+            "pipelines": [{"id":"factory", "steps":[{"id":"check", "name":"Check", "type":"shell", "command":"touch started; sleep 30; touch finished", "transitions":[{"outcome":"completed", "to":null}, {"outcome":"failed", "to":null}]}]}]
         }),
     );
     let app = std::sync::Arc::new(f.app());
@@ -460,7 +461,7 @@ async fn execute_refuses_human_steps_without_advancing() {
     let app = f.app();
     let run = f.start(&app, 5, json!([])).await;
     let run = f.submit(&app, &run, "completed").await.unwrap();
-    let run = f.submit(&app, &run, "approved").await.unwrap();
+    let run = f.submit(&app, &run, "completed").await.unwrap();
     let error = app
         .execute(WorkCommand::Execute {
             id: run["id"].as_str().unwrap().into(),
@@ -482,7 +483,8 @@ async fn execute_refuses_human_steps_without_advancing() {
 async fn unconfigured_progress_is_rejected_without_advancing() {
     let f = Fixture::new();
     let mut config = common::read_config(&f.path);
-    config["pipelines"][0]["steps"][0]["transitions"] = json!([]);
+    config["pipelines"][0]["steps"][0]["transitions"] =
+        json!([{"outcome":"completed", "to":"review"}]);
     common::write_config(&f.path, &config);
     let app = f.app();
     let run = f.start(&app, 50, json!([])).await;
@@ -528,25 +530,25 @@ async fn configured_rework_continues_same_step_and_is_bounded() {
         next["allowedOutcomes"]
             .as_array()
             .unwrap()
-            .contains(&json!("revise_build"))
+            .contains(&json!("revise"))
     );
-    let first = f.submit(&app, &start, "revise_build").await.unwrap();
+    let first = f.submit(&app, &start, "revise").await.unwrap();
     assert_eq!(first["currentStep"], "build");
     assert_eq!(first["session"]["revision"], 1);
-    assert_eq!(first["steps"][0]["outcome"], "revise_build");
+    assert_eq!(first["steps"][0]["outcome"], "revise");
     assert_eq!(first["steps"][1]["attempt"], 2);
-    assert!(f.submit(&app, &start, "revise_build").await.is_err());
+    assert!(f.submit(&app, &start, "revise").await.is_err());
     assert!(
         f.submit(&app, &first, "completed")
             .await
             .unwrap_err()
             .contains("Configured check failed")
     );
-    let second = f.submit(&app, &first, "revise_build").await.unwrap();
-    let third = f.submit(&app, &second, "revise_build").await.unwrap();
+    let second = f.submit(&app, &first, "revise").await.unwrap();
+    let third = f.submit(&app, &second, "revise").await.unwrap();
     assert_eq!(third["status"], "running");
-    let fourth = f.submit(&app, &third, "revise_build").await.unwrap();
-    let fifth = f.submit(&app, &fourth, "revise_build").await.unwrap();
+    let fourth = f.submit(&app, &third, "revise").await.unwrap();
+    let fifth = f.submit(&app, &fourth, "revise").await.unwrap();
     assert_eq!(fifth["status"], "limitExhausted");
     assert_eq!(fifth["steps"].as_array().unwrap().len(), 5);
     assert!(!fifth["endedAt"].is_null());
@@ -558,7 +560,7 @@ async fn next_returns_latest_handoff_without_replaying_large_traces() {
     let f = Fixture::new();
     let app = f.app();
     let run = f.start(&app, 50, json!([])).await;
-    let run = f.submit(&app, &run, "revise_build").await.unwrap();
+    let run = f.submit(&app, &run, "revise").await.unwrap();
     let id = run["id"].as_str().unwrap();
     let repo =
         baton_adapters::repositories::filesystem_work::FilesystemWorkRepository(f.path.clone());
@@ -587,7 +589,7 @@ async fn explicit_rework_loop_obeys_the_overall_attempt_limit() {
     let app = f.app();
     let mut run = f.start(&app, 5, json!([])).await;
     for _ in 0..5 {
-        run = f.submit(&app, &run, "revise_build").await.unwrap();
+        run = f.submit(&app, &run, "revise").await.unwrap();
     }
     assert_eq!(run["status"], "limitExhausted");
     assert_eq!(run["steps"].as_array().unwrap().len(), 5);
@@ -604,7 +606,7 @@ async fn work_no_longer_creates_or_changes_markdown_notes() {
         .join(format!("{}.md", start["id"].as_str().unwrap()));
     assert!(!path.exists());
     std::fs::write(&path, "existing notes").unwrap();
-    let continued = f.submit(&app, &start, "revise_build").await.unwrap();
+    let continued = f.submit(&app, &start, "revise").await.unwrap();
     assert_eq!(continued["currentStep"], "build");
     assert_eq!(std::fs::read_to_string(path).unwrap(), "existing notes");
 }
@@ -614,7 +616,7 @@ async fn rework_can_finish_and_advance_to_review() {
     let f = Fixture::new();
     let app = f.app();
     let start = f.start(&app, 50, json!([])).await;
-    let continued = f.submit(&app, &start, "revise_build").await.unwrap();
+    let continued = f.submit(&app, &start, "revise").await.unwrap();
     drop(app);
     let app = f.app();
     let restored = f
@@ -656,7 +658,7 @@ async fn demo_pipeline_runs_in_temporary_workspace() {
     assert_eq!(plan["currentStep"], "build");
     let build = f.submit(&app, &plan, "completed").await.unwrap();
     assert_eq!(build["currentStep"], "review");
-    let review = f.submit(&app, &build, "approved").await.unwrap();
+    let review = f.submit(&app, &build, "completed").await.unwrap();
     assert_eq!(review["status"], "waitingHuman");
     assert_eq!(review["currentStep"], "approval");
 }
@@ -678,8 +680,8 @@ async fn external_step_limit_counts_submissions_and_next_reads_are_idempotent() 
         .await
         .unwrap();
     assert_eq!(first_next, second_next);
-    let first = f.submit(&app, &start, "revise_build").await.unwrap();
-    let second = f.submit(&app, &first, "revise_build").await.unwrap();
+    let first = f.submit(&app, &start, "revise").await.unwrap();
+    let second = f.submit(&app, &first, "revise").await.unwrap();
     assert_eq!(second["status"], "limitExhausted");
     assert_eq!(
         second["steps"]
@@ -737,7 +739,7 @@ async fn rework_and_human_wait_survive_reopening_without_runtime_or_worktree_all
             .unwrap_err()
             .contains("Stale")
     );
-    let rework = f.submit(&app, &review, "revise_build").await.unwrap();
+    let rework = f.submit(&app, &review, "revise").await.unwrap();
     assert_eq!(rework["currentStep"], "build");
     assert_eq!(rework["steps"][2]["attempt"], 3);
     drop(app);
@@ -748,7 +750,7 @@ async fn rework_and_human_wait_survive_reopening_without_runtime_or_worktree_all
         .unwrap();
     assert_eq!(restored, rework);
     let review = f.submit(&app, &restored, "completed").await.unwrap();
-    let human = f.submit(&app, &review, "approved").await.unwrap();
+    let human = f.submit(&app, &review, "completed").await.unwrap();
     assert_eq!(human["status"], "waitingHuman");
     assert!(f.submit(&app, &human, "approved").await.is_err());
     let result = json!({"command":"respond", "id":id, "action":{
@@ -813,15 +815,15 @@ async fn successful_terminal_outcomes_cannot_bypass_checks() {
     let f = Fixture::new();
     let mut config = common::read_config(&f.path);
     config["pipelines"][0]["steps"][0]["transitions"] = json!([
-        {"outcome":"responded", "to":null},
-        {"outcome":"revise_build", "to":null}
+        {"outcome":"completed", "to":null},
+        {"outcome":"revise", "to":null}
     ]);
     common::write_config(&f.path, &config);
     let app = f.app();
     let start = f
         .start(&app, 50, json!([{"stepId":"build", "command":"false"}]))
         .await;
-    for outcome in ["responded", "revise_build"] {
+    for outcome in ["completed", "revise"] {
         assert!(
             f.submit(&app, &start, outcome)
                 .await
@@ -899,10 +901,10 @@ async fn next_restores_human_decisions_after_restart_without_replaying_trace() {
     let f = Fixture::new();
     let mut config = common::read_config(&f.path);
     config["pipelines"][0]["steps"] = json!([
-        {"id":"clarify", "name":"Clarify scope", "type":"human"},
-        {"id":"plan", "name":"Plan", "type":"agent", "agentId":"worker"},
-        {"id":"build", "name":"Build", "type":"agent", "agentId":"worker"},
-        {"id":"review", "name":"Review", "type":"agent", "agentId":"worker"}
+        {"id":"clarify", "name":"Clarify scope", "type":"human", "transitions":[{"outcome":"completed", "to":"plan"}, {"outcome":"approved", "to":null}, {"outcome":"failed", "to":null}]},
+        {"id":"plan", "name":"Plan", "type":"agent", "agentId":"worker", "transitions":[{"outcome":"completed", "to":"build"}]},
+        {"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "transitions":[{"outcome":"completed", "to":"review"}]},
+        {"id":"review", "name":"Review", "type":"agent", "agentId":"worker", "transitions":[{"outcome":"completed", "to":null}]}
     ]);
     common::write_config(&f.path, &config);
     let app = f.app();
@@ -911,7 +913,7 @@ async fn next_restores_human_decisions_after_restart_without_replaying_trace() {
     let mut answer = String::from("Support Tokio, WASM and Embassy. ");
     answer.push_str(&"x".repeat(16_384 - answer.len()));
     let planned = f.call(&app, json!({"command":"respond", "id":id, "action":{
-        "revision":0, "stepId":"clarify", "attempt":1, "outcome":"responded", "response":answer
+        "revision":0, "stepId":"clarify", "attempt":1, "outcome":"completed", "response":answer
     }})).await.unwrap();
     let built = f.submit(&app, &planned, "completed").await.unwrap();
     let reviewed = f.submit(&app, &built, "completed").await.unwrap();

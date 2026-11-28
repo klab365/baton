@@ -915,9 +915,9 @@ mod outcome_prompt_tests {
         assert!(!prompt.contains("Use blocked only"));
 
         let mut other_policy = "Plan only; do not modify files.".to_owned();
-        append_outcome_instruction(&mut other_policy, &[Outcome::Approved, Outcome::Rejected]);
+        append_outcome_instruction(&mut other_policy, &[Outcome::Approved, Outcome::Failed]);
         assert!(other_policy.contains("Plan only; do not modify files."));
-        assert!(other_policy.contains("approved, rejected"));
+        assert!(other_policy.contains("approved, failed"));
         assert!(!other_policy.contains("completed"));
     }
 

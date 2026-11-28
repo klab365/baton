@@ -32,7 +32,7 @@
           "name": "Write",
           "agentId": "writer",
           "transitions": [
-
+            { "outcome": "completed", "to": "review" }
           ],
           "type": "agent"
         },
@@ -41,7 +41,7 @@
           "name": "Review",
           "agentId": "reviewer",
           "transitions": [
-
+            { "outcome": "completed", "to": null }
           ],
           "type": "agent"
         }

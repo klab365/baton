@@ -516,7 +516,7 @@ printf 'done'
             &pi,
             r#"#!/bin/sh
 cat > /dev/null
-printf '{"outcome":"completed","summary":"handoff"}' > "$BATON_PI_OUTCOME_FILE"
+printf '{"loop_complete":true,"outcome":"completed","summary":"handoff"}' > "$BATON_PI_OUTCOME_FILE"
 printf 'done'
 "#,
         )
@@ -655,7 +655,10 @@ printf 'done'
         .unwrap();
         config.agents[0].runtime_kind = RuntimeKind::Pi;
         config.pipelines[0].steps.truncate(1);
-        config.pipelines[0].steps[0].transitions.clear();
+        config.pipelines[0].steps[0].transitions = vec![baton_core::domain::project::Transition {
+            outcome: Outcome::Completed,
+            to: None,
+        }];
         let repository = Arc::new(FilesystemCredentialRepository::new(
             root.path().join("vault"),
         ));
@@ -711,7 +714,7 @@ else
   printf '{"type":"session","id":"%s","cwd":"%s"}\n{"type":"message","message":{"role":"user","content":"%s"}}\n{"type":"message","message":{"role":"assistant"}}\n' "$id" "$PWD" "$prompt" > "$file"
 fi
 case "$prompt" in
-  *structured-request*) printf '{"outcome":"completed","summary":"report summary","structured_handoff":{"version":1,"summary":"Structured","findings":[]}}' > "$BATON_PI_OUTCOME_FILE" ;;
+  *structured-request*) printf '{"loop_complete":true,"outcome":"completed","summary":"report summary","structured_handoff":{"version":1,"summary":"Structured","findings":[]}}' > "$BATON_PI_OUTCOME_FILE" ;;
 esac
 printf 'legacy final answer'
 "##).unwrap();
@@ -808,7 +811,7 @@ else
 fi
 case "$prompt" in
   *'Baton rejected your previous report'*)
-    printf '{"outcome":"completed","summary":"handoff","structured_handoff":{"version":1,"summary":"handoff"}}' > "$BATON_PI_OUTCOME_FILE" ;;
+    printf '{"loop_complete":true,"outcome":"completed","summary":"handoff","structured_handoff":{"version":1,"summary":"handoff"}}' > "$BATON_PI_OUTCOME_FILE" ;;
 esac
 printf '%s\n' "$prompt" >> "$session/prompts"
 printf 'handoff'
@@ -1170,7 +1173,7 @@ exit 0
         let config = baton_core::domain::project::parse_config(r#"{
             "schemaVersion": 7,
             "agents": [{"id":"agent","systemPrompt":"test","credentialId":"selected","skillIds":[]}],
-            "pipelines": [{"id":"pipeline","steps":[{"id":"step","name":"Step","type":"agent","agentId":"agent"}]}]
+            "pipelines": [{"id":"pipeline","steps":[{"id":"step","name":"Step","type":"agent","agentId":"agent","transitions":[{"outcome":"completed","to":null}]}]}]
         }"#).unwrap();
         let runtime = factory.create(&config, "pipeline").unwrap();
         assert!(repository.acquire_delete_lease("selected").is_err());

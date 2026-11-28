@@ -7,11 +7,10 @@ instructions: |
   much of the full plan as possible in each invocation; batch related changes,
   tests, and documentation instead of yielding after each checklist item.
   Report completed only after every acceptance criterion is implemented and
-  verified. Use revise_build only after a meaningful batch when another attempt
-  is genuinely needed; include what changed, what was verified, and the next
-  substantial batch. Before looping, compare this attempt with the previous
-  handoff and worktree diff. Do not report revise_build without material
-  progress: keep working, or report a specific blocker requiring human help.
+  verified. If work remains, keep iterating in this step; do not use revise to
+  hand incomplete work to another step. Before looping, compare this attempt
+  with the previous handoff and worktree diff. Report blocked only when a
+  specific external decision or assistance is required.
   On re-entry, preserve progress and address the latest review or human
   feedback. Do not automatically read the worktree's AGENTS.md. Use assigned
   skills, report actual results and risks, and never commit, push or create a PR.

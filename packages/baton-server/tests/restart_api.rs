@@ -112,8 +112,8 @@ async fn api_stops_interrupted_rig_run_for_manual_reconciliation() {
             "schemaVersion":7,
             "agents":[{"id":"worker", "systemPrompt":"Complete the task", "provider":"rig", "model":"ollama/fake", "credentialId":"fake", "skillIds":[]}],
             "pipelines":[{"id":"factory", "steps":[
-                {"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "includeTask":true},
-                {"id":"approval", "name":"Human approval", "type":"human"}
+                {"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "includeTask":true, "transitions":[{"outcome":"completed", "to":"approval"}]},
+                {"id":"approval", "name":"Human approval", "type":"human", "transitions":[{"outcome":"approved", "to":null}, {"outcome":"failed", "to":null}, {"outcome":"completed", "to":null}]}
             ]}]
         }),
     );

@@ -77,6 +77,7 @@ struct Script {
     retrieved_attempts: Vec<u32>,
     decision: Option<AgentDecision>,
     omit_structured_handoff_on_call: Option<usize>,
+    omit_outcome: bool,
     emit_observed_activity: bool,
     no_session: bool,
 }
@@ -171,6 +172,7 @@ impl AgentRuntime for Script {
                 }
             }
             self.decision = Some(AgentDecision {
+                loop_complete: true,
                 outcome: decision.outcome,
                 summary,
                 structured_handoff: decision.structured_handoff,
@@ -194,30 +196,41 @@ impl AgentRuntime for Script {
         self.allowed.push(allowed_outcomes.to_vec());
         let call = self.inputs.len();
         let output = self.execute(directory, agent, input)?;
-        if self.omit_structured_handoff_on_call != Some(call) {
-            if let Some(decision) = self.decision.as_mut() {
-                if decision.structured_handoff.is_none() {
-                    decision.structured_handoff = Some(
-                        serde_json::from_value(serde_json::json!({
-                            "version": 1,
-                            "summary": decision.summary.clone(),
-                        }))
-                        .map_err(|error| error.to_string())?,
-                    );
-                }
-            } else if allowed_outcomes.is_empty() {
-                self.decision = Some(AgentDecision {
-                    outcome: Outcome::Completed,
-                    summary: output.clone(),
-                    structured_handoff: Some(
+        if let Some(decision) = self.decision.as_mut() {
+            if self.omit_structured_handoff_on_call == Some(call) {
+                decision.structured_handoff = None;
+            } else if decision.structured_handoff.is_none() {
+                decision.structured_handoff = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "version": 1,
+                        "summary": decision.summary.clone(),
+                    }))
+                    .map_err(|error| error.to_string())?,
+                );
+            }
+        } else if !self.omit_outcome && !output.trim_start().starts_with('{') {
+            let outcome = allowed_outcomes
+                .iter()
+                .find(|outcome| **outcome == Outcome::Completed)
+                .or_else(|| allowed_outcomes.first())
+                .cloned()
+                .unwrap_or(Outcome::Completed);
+            self.decision = Some(AgentDecision {
+                loop_complete: true,
+                outcome,
+                summary: output.clone(),
+                structured_handoff: if self.omit_structured_handoff_on_call == Some(call) {
+                    None
+                } else {
+                    Some(
                         serde_json::from_value(serde_json::json!({
                             "version": 1,
                             "summary": output.clone(),
                         }))
                         .map_err(|error| error.to_string())?,
-                    ),
-                });
-            }
+                    )
+                },
+            });
         }
         Ok(output)
     }
@@ -259,19 +272,20 @@ fn config() -> ProjectConfig {
     let mut json: serde_json::Value =
         serde_json::from_str(include_str!("../../baton-core/tests/fixture_config.json")).unwrap();
     json["pipelines"][0]["steps"] = serde_json::json!([
-        {"id":"plan", "name":"Plan", "type":"agent", "agentId":"writer", "includeTask":true},
-        {"id":"build", "name":"Build", "type":"agent", "agentId":"writer", "includeTask":true},
+        {"id":"plan", "name":"Plan", "type":"agent", "agentId":"writer", "includeTask":true, "transitions":[{"outcome":"completed", "to":"build"}, {"outcome":"revise", "to":"plan"}]},
+
+        {"id":"build", "name":"Build", "type":"agent", "agentId":"writer", "includeTask":true, "transitions":[{"outcome":"completed", "to":"review"}]},
+
         {"id":"review", "name":"Review", "type":"agent", "agentId":"reviewer", "includeTask":true, "transitions":[
-            {"outcome":"approved", "to":"human", "maxTraversals":1},
-            {"outcome":"revise_build", "to":"build", "maxTraversals":1},
-            {"outcome":"revise_plan", "to":"plan", "maxTraversals":1}
+            {"outcome":"completed", "to":"human", "maxTraversals":1},
+            {"outcome":"revise", "to":"build"}
         ]},
         {"id":"human", "name":"Human approval", "type":"human", "transitions":[
             {"outcome":"approved", "to":"finish", "maxTraversals":1},
-            {"outcome":"rejected", "to":null, "maxTraversals":1},
-            {"outcome":"responded", "to":"build", "maxTraversals":1}
+            {"outcome":"failed", "to":null, "maxTraversals":1},
+            {"outcome":"completed", "to":"build", "maxTraversals":1}
         ]},
-        {"id":"finish", "name":"Finish", "type":"agent", "agentId":"writer", "includeTask":true}
+        {"id":"finish", "name":"Finish", "type":"agent", "agentId":"writer", "includeTask":true, "transitions":[{"outcome":"completed", "to":null}]}
     ]);
     parse_config(&json.to_string()).unwrap()
 }
@@ -431,6 +445,7 @@ fn invalid_handoff_retries_are_bounded_and_fail_closed() {
         .unwrap(),
     ];
     let mut runtime = Script::new(&["not a report", "still not a report", "no report again"]);
+    runtime.omit_outcome = true;
     let run = start_pipeline(
         &graph,
         "draft",
@@ -455,15 +470,15 @@ fn invalid_handoff_retries_are_bounded_and_fail_closed() {
 }
 
 #[test]
-fn approval_with_open_structured_finding_is_routed_back_to_build() {
+fn reviewer_can_request_revisions_for_open_structured_findings() {
     let fixture = Fixture::new();
     let graph = config();
     let mut runtime = Script::new(&[
         "Plan",
         r#"{"outcome":"completed","output":"Build","structured_handoff":{"version":1,"summary":"Build","findings":[{"id":"F-1","status":"open","description":"Add regression test"}]}}"#,
-        r#"{"outcome":"approved","output":"Looks good","structured_handoff":{"version":1,"summary":"Review","findings":[{"id":"F-1","status":"open","description":"Add regression test"}]}}"#,
+        r#"{"outcome":"revise","output":"Add regression test","structured_handoff":{"version":1,"summary":"Review","findings":[{"id":"F-1","status":"open","description":"Add regression test"}]}}"#,
         r#"{"outcome":"completed","output":"Fixed","structured_handoff":{"version":1,"summary":"Fixed","findings":[{"id":"F-1","status":"resolved","description":"Added regression test"}]}}"#,
-        r#"{"outcome":"approved","output":"Approved","structured_handoff":{"version":1,"summary":"Verified","findings":[{"id":"F-1","status":"resolved","description":"Added regression test"}]}}"#,
+        r#"{"outcome":"completed","output":"Approved","structured_handoff":{"version":1,"summary":"Verified","findings":[{"id":"F-1","status":"resolved","description":"Added regression test"}]}}"#,
     ]);
 
     let run = start_pipeline(
@@ -482,8 +497,7 @@ fn approval_with_open_structured_finding_is_routed_back_to_build() {
         .iter()
         .find(|step| step.step_id == "review" && step.attempt == 3)
         .unwrap();
-    assert_eq!(gated_review.outcome, Some(Outcome::ReviseBuild));
-    assert!(gated_review.output.as_deref().unwrap().contains("F-1"));
+    assert_eq!(gated_review.outcome, Some(Outcome::Revise));
     assert_eq!(
         run.steps
             .iter()
@@ -496,7 +510,7 @@ fn approval_with_open_structured_finding_is_routed_back_to_build() {
         .iter()
         .find(|step| step.step_id == "review" && step.attempt == 5)
         .unwrap();
-    assert_eq!(final_review.outcome, Some(Outcome::Approved));
+    assert_eq!(final_review.outcome, Some(Outcome::Completed));
 }
 
 #[test]
@@ -504,8 +518,8 @@ fn sequential_agent_steps_require_structured_handoffs_without_changing_text_flow
     let fixture = Fixture::new();
     let mut graph = config();
     graph.pipelines[0].steps = serde_json::from_value(serde_json::json!([
-        {"id":"build","name":"Build","type":"agent","agentId":"writer"},
-        {"id":"finish","name":"Finish","type":"agent","agentId":"writer"}
+        {"id":"build","name":"Build","type":"agent","agentId":"writer","transitions":[{"outcome":"completed","to":"finish"}]},
+        {"id":"finish","name":"Finish","type":"agent","agentId":"writer","transitions":[{"outcome":"completed","to":null}]}
     ]))
     .unwrap();
     let report = serde_json::json!({"version":1,"summary":"Keep tracking","findings":[{"id":"F-SEQ","status":"open","description":"Check generated output"}]});
@@ -537,10 +551,10 @@ fn later_agent_can_retrieve_and_resolve_a_finding_omitted_from_bounded_context()
     let fixture = Fixture::new();
     let mut graph = config();
     graph.pipelines[0].steps = serde_json::from_value(serde_json::json!([
-        {"id":"one","name":"One","type":"agent","agentId":"writer"},
-        {"id":"two","name":"Two","type":"agent","agentId":"writer"},
-        {"id":"three","name":"Three","type":"agent","agentId":"writer"},
-        {"id":"four","name":"Four","type":"agent","agentId":"writer"}
+        {"id":"one","name":"One","type":"agent","agentId":"writer","transitions":[{"outcome":"completed","to":"two"}]},
+        {"id":"two","name":"Two","type":"agent","agentId":"writer","transitions":[{"outcome":"completed","to":"three"}]},
+        {"id":"three","name":"Three","type":"agent","agentId":"writer","transitions":[{"outcome":"completed","to":"four"}]},
+        {"id":"four","name":"Four","type":"agent","agentId":"writer","transitions":[{"outcome":"completed","to":null}]}
     ]))
     .unwrap();
     let report = |start: u32, count: u32| {
@@ -590,8 +604,8 @@ fn structured_handoff_survives_wait_reload_and_reaches_next_agent() {
     let mut graph = config();
     graph.pipelines[0].steps = serde_json::from_value(serde_json::json!([
         {"id":"build", "name":"Build", "type":"agent", "agentId":"writer", "transitions":[{"outcome":"completed", "to":"human"}]},
-        {"id":"human", "name":"Human", "type":"human", "transitions":[{"outcome":"responded", "to":"finish"}]},
-        {"id":"finish", "name":"Finish", "type":"agent", "agentId":"writer"}
+        {"id":"human", "name":"Human", "type":"human", "transitions":[{"outcome":"completed", "to":"finish"}, {"outcome":"approved", "to":null}, {"outcome":"failed", "to":null}]},
+        {"id":"finish", "name":"Finish", "type":"agent", "agentId":"writer", "transitions":[{"outcome":"completed", "to":null}]}
     ])).unwrap();
     let report = serde_json::json!({"version":1,"summary":"Build ready","findings":[{"id":"F-1","status":"open","description":"Check lockfile"}]});
     let mut runtime = Script::new(&[&serde_json::json!({"outcome":"completed","output":"Build ready","structured_handoff":report}).to_string()]);
@@ -619,7 +633,7 @@ fn structured_handoff_survives_wait_reload_and_reaches_next_agent() {
     let mut continuation = Script::new(&["finished"]);
     let completed = resume_human(
         "structured-resume",
-        Outcome::Responded,
+        Outcome::Completed,
         "Continue",
         &mut continuation,
         &fixture.repo(),
@@ -639,20 +653,20 @@ fn repeated_review_findings_pause_and_resume_after_repository_reload() {
     let fixture = Fixture::new();
     let mut graph = config();
     graph.pipelines[0].steps = serde_json::from_value(serde_json::json!([
-        {"id":"build", "name":"Build", "type":"agent", "agentId":"writer"},
+        {"id":"build", "name":"Build", "type":"agent", "agentId":"writer", "transitions":[{"outcome":"completed", "to":"review"}]},
         {"id":"review", "name":"Review", "type":"agent", "agentId":"reviewer", "transitions":[
-            {"outcome":"revise_build", "to":"build"}, {"outcome":"approved", "to":null}
+            {"outcome":"revise", "to":"build"}, {"outcome":"completed", "to":null}
         ]}
     ]))
     .unwrap();
     let repo = fixture.repo();
     let mut script = Script::new(&[
         "build 1",
-        r#"{"outcome":"revise_build","output":"Missing test"}"#,
+        r#"{"outcome":"revise","output":"Missing test"}"#,
         "build 2",
-        r#"{"outcome":"revise_build","output":"Missing test"}"#,
+        r#"{"outcome":"revise","output":"Missing test"}"#,
         "build 3",
-        r#"{"outcome":"revise_build","output":"Missing test"}"#,
+        r#"{"outcome":"revise","output":"Missing test"}"#,
     ]);
     let paused =
         start_pipeline(&graph, "draft", "task", "loop-review", &mut script, &repo).unwrap();
@@ -680,10 +694,11 @@ fn repeated_review_findings_pause_and_resume_after_repository_reload() {
         .is_err()
     );
     assert_eq!(fixture.repo().load("loop-review").unwrap(), paused);
-    let mut continuation = Script::new(&["fixed", r#"{"outcome":"approved","output":"Verified"}"#]);
+    let mut continuation =
+        Script::new(&["fixed", r#"{"outcome":"completed","output":"Verified"}"#]);
     let resumed = resume_human(
         "loop-review",
-        Outcome::Responded,
+        Outcome::Completed,
         "Add the missing test",
         &mut continuation,
         &fixture.repo(),
@@ -703,21 +718,21 @@ fn changing_review_findings_do_not_pause_productive_iterations() {
     let fixture = Fixture::new();
     let mut graph = config();
     graph.pipelines[0].steps = serde_json::from_value(serde_json::json!([
-        {"id":"build", "name":"Build", "type":"agent", "agentId":"writer"},
+        {"id":"build", "name":"Build", "type":"agent", "agentId":"writer", "transitions":[{"outcome":"completed", "to":"review"}]},
         {"id":"review", "name":"Review", "type":"agent", "agentId":"reviewer", "transitions":[
-            {"outcome":"revise_build", "to":"build"}, {"outcome":"approved", "to":null}
+            {"outcome":"revise", "to":"build"}, {"outcome":"completed", "to":null}
         ]}
     ]))
     .unwrap();
     let mut script = Script::new(&[
         "build",
-        r#"{"outcome":"revise_build","output":"Fix A"}"#,
+        r#"{"outcome":"revise","output":"Fix A"}"#,
         "build",
-        r#"{"outcome":"revise_build","output":"Fix B"}"#,
+        r#"{"outcome":"revise","output":"Fix B"}"#,
         "build",
-        r#"{"outcome":"revise_build","output":"Fix C"}"#,
+        r#"{"outcome":"revise","output":"Fix C"}"#,
         "build",
-        r#"{"outcome":"approved","output":"Verified"}"#,
+        r#"{"outcome":"completed","output":"Verified"}"#,
     ]);
     let run = start_pipeline(
         &graph,
@@ -740,7 +755,7 @@ fn changing_review_findings_do_not_pause_productive_iterations() {
 struct ResumeFactory;
 impl AgentRuntimeFactory for ResumeFactory {
     fn create(&self, _: &ProjectConfig, _: &str) -> Result<Box<dyn AgentRuntime>, String> {
-        let mut runtime = Script::new(&[r#"{"outcome":"approved","output":"Verified"}"#]);
+        let mut runtime = Script::new(&[r#"{"outcome":"completed","output":"Verified"}"#]);
         runtime.emit_observed_activity = true;
         Ok(Box::new(runtime))
     }
@@ -753,7 +768,7 @@ fn interrupted_agent_resumes_in_same_worktree_with_reconciliation_warning() {
     let mut step = config.pipelines[0].steps[2].clone();
     step.max_attempts = Some(2);
     step.transitions = vec![baton_core::domain::project::Transition {
-        outcome: Outcome::Approved,
+        outcome: Outcome::Completed,
         to: None,
     }];
     config.pipelines[0].steps = vec![step];
@@ -763,7 +778,7 @@ fn interrupted_agent_resumes_in_same_worktree_with_reconciliation_warning() {
         "draft",
         "task",
         "resume-agent",
-        &mut Script::new(&[r#"{"outcome":"approved","output":"original"}"#]),
+        &mut Script::new(&[r#"{"outcome":"completed","output":"original"}"#]),
         &repo,
     )
     .unwrap();
@@ -824,6 +839,16 @@ fn interrupted_shell_is_not_replayed_automatically() {
         command: "true".into(),
         timeout_seconds: None,
     };
+    step.transitions = vec![
+        baton_core::domain::project::Transition {
+            outcome: Outcome::Completed,
+            to: None,
+        },
+        baton_core::domain::project::Transition {
+            outcome: Outcome::Failed,
+            to: None,
+        },
+    ];
     config.pipelines[0].steps = vec![step];
     let repo = fixture.repo();
     let mut run = start_pipeline(
@@ -858,7 +883,7 @@ fn planning_blocker_human_response_returns_to_plan_with_both_contexts() {
     let mut graph = config();
     graph.pipelines[0].steps = vec![
         serde_json::from_value(serde_json::json!({"id":"plan","name":"Plan","type":"agent","agentId":"writer","transitions":[{"outcome":"blocked","to":"plan-help"},{"outcome":"completed","to":null}]})).unwrap(),
-        serde_json::from_value(serde_json::json!({"id":"plan-help","name":"Clarify plan","type":"human","transitions":[{"outcome":"responded","to":"plan"}]})).unwrap(),
+        serde_json::from_value(serde_json::json!({"id":"plan-help","name":"Clarify plan","type":"human","transitions":[{"outcome":"completed","to":"plan"}]})).unwrap(),
     ];
     let repository = fixture.repo();
     let waiting = start_pipeline(
@@ -891,7 +916,7 @@ fn planning_blocker_human_response_returns_to_plan_with_both_contexts() {
     let mut runtime = Script::new(&[r#"{"outcome":"completed","output":"Revised plan"}"#]);
     let resumed = resume_human(
         "planning-blocked",
-        Outcome::Responded,
+        Outcome::Completed,
         "Use acceptance criteria A",
         &mut runtime,
         &repository,
@@ -950,7 +975,7 @@ fn managed_repeated_blocker_warns_and_preserves_transition_after_reload() {
     let mut graph = config();
     graph.pipelines[0].steps = vec![
         serde_json::from_value(serde_json::json!({"id":"plan","name":"Plan","type":"agent","agentId":"writer","transitions":[{"outcome":"blocked","to":"help"},{"outcome":"completed","to":null}]})).unwrap(),
-        serde_json::from_value(serde_json::json!({"id":"help","name":"Help","type":"human","transitions":[{"outcome":"responded","to":"plan"}]})).unwrap(),
+        serde_json::from_value(serde_json::json!({"id":"help","name":"Help","type":"human","transitions":[{"outcome":"completed","to":"plan"}]})).unwrap(),
     ];
     let repository = fixture.repo();
     let waiting = start_pipeline(
@@ -967,7 +992,7 @@ fn managed_repeated_blocker_warns_and_preserves_transition_after_reload() {
     assert_eq!(waiting.status, Status::WaitingHuman);
     let resumed = resume_human(
         "repeated-blocker",
-        Outcome::Responded,
+        Outcome::Completed,
         "Use A",
         &mut Script::new(&[
             r#"{"outcome":"blocked","output":"Need decision","blocker_reason":"unclear"}"#,
@@ -998,7 +1023,7 @@ fn implementation_blocker_can_reach_human_after_assistance() {
         serde_json::from_value(serde_json::json!({"id":"plan","name":"Plan","type":"agent","agentId":"writer","transitions":[{"outcome":"completed","to":"build"}]})).unwrap(),
         serde_json::from_value(serde_json::json!({"id":"build","name":"Build","type":"agent","agentId":"writer","transitions":[{"outcome":"blocked","to":"assist"},{"outcome":"completed","to":null}]})).unwrap(),
         serde_json::from_value(serde_json::json!({"id":"assist","name":"Assist","type":"agent","agentId":"reviewer","transitions":[{"outcome":"blocked","to":"build-help"}]})).unwrap(),
-        serde_json::from_value(serde_json::json!({"id":"build-help","name":"Resolve blocker","type":"human","transitions":[{"outcome":"responded","to":"build"}]})).unwrap(),
+        serde_json::from_value(serde_json::json!({"id":"build-help","name":"Resolve blocker","type":"human","transitions":[{"outcome":"completed","to":"build"}]})).unwrap(),
     ];
     let repository = fixture.repo();
     let waiting = start_pipeline(
@@ -1011,7 +1036,7 @@ fn implementation_blocker_can_reach_human_after_assistance() {
     let mut runtime = Script::new(&[r#"{"outcome":"completed","output":"Build fixed"}"#]);
     let resumed = resume_human(
         "build-blocked",
-        Outcome::Responded,
+        Outcome::Completed,
         "Use approved mirror",
         &mut runtime,
         &repository,
@@ -1046,7 +1071,7 @@ fn configured_human_wait_resumes_from_frozen_snapshot_after_restart() {
     let mut graph = config();
     graph.pipelines[0].steps = vec![
         serde_json::from_value(serde_json::json!({"id":"build","name":"Build","type":"agent","agentId":"writer","transitions":[{"outcome":"blocked","to":"build-help"},{"outcome":"completed","to":null}]})).unwrap(),
-        serde_json::from_value(serde_json::json!({"id":"build-help","name":"Help","type":"human","transitions":[{"outcome":"responded","to":"build"}]})).unwrap(),
+        serde_json::from_value(serde_json::json!({"id":"build-help","name":"Help","type":"human","transitions":[{"outcome":"completed","to":"build"}]})).unwrap(),
     ];
     let repository = fixture.repo();
     let waiting = start_pipeline(&graph, "draft", "task", "frozen-help", &mut Script::new(&[r#"{"outcome":"blocked","output":"Build blocked","blocker_reason":"registry unavailable"}"#]), &repository).unwrap();
@@ -1106,7 +1131,7 @@ fn configured_human_restart_reader() {
     let mut runtime = Script::new(&[r#"{"outcome":"completed","output":"Build complete"}"#]);
     let resumed = resume_human(
         "frozen-help",
-        Outcome::Responded,
+        Outcome::Completed,
         "Use cached artifact",
         &mut runtime,
         &repository,
@@ -1274,7 +1299,12 @@ fn cancellation_after_step_start_is_serialized_before_agent_side_effects() {
 
     let fixture = Fixture::new();
     let mut config = config();
-    config.pipelines[0].steps = vec![config.pipelines[0].steps[0].clone()];
+    let mut step = config.pipelines[0].steps[0].clone();
+    step.transitions = vec![baton_core::domain::project::Transition {
+        outcome: Outcome::Completed,
+        to: None,
+    }];
+    config.pipelines[0].steps = vec![step];
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let repository = PauseStartRepository {
@@ -1430,7 +1460,12 @@ fn cancellation_wins_over_a_non_observer_terminal_write() {
 
     let fixture = Fixture::new();
     let mut cfg = config();
-    cfg.pipelines[0].steps = vec![cfg.pipelines[0].steps[0].clone()];
+    let mut step = cfg.pipelines[0].steps[0].clone();
+    step.transitions = vec![baton_core::domain::project::Transition {
+        outcome: Outcome::Completed,
+        to: None,
+    }];
+    cfg.pipelines[0].steps = vec![step];
     let base = fixture.repo();
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -1473,11 +1508,14 @@ fn cancellation_wins_over_a_non_observer_terminal_write() {
 }
 
 #[test]
-fn linear_steps_reject_oversized_final_handoffs() {
+fn terminal_steps_reject_oversized_final_handoffs() {
     let fixture = Fixture::new();
     let mut config = config();
     config.pipelines[0].steps = vec![config.pipelines[0].steps[2].clone()];
-    config.pipelines[0].steps[0].transitions.clear();
+    config.pipelines[0].steps[0].transitions = vec![baton_core::domain::project::Transition {
+        outcome: Outcome::Completed,
+        to: None,
+    }];
     let oversized = "x".repeat(16 * 1024 + 1);
     let mut runtime = Script::new(&[&oversized, &oversized, &oversized]);
     let run = start_pipeline(
@@ -1506,11 +1544,11 @@ fn branching_steps_reject_empty_and_oversized_reported_handoffs() {
         let mut config = config();
         let mut step = config.pipelines[0].steps[2].clone();
         step.transitions = vec![baton_core::domain::project::Transition {
-            outcome: Outcome::Approved,
+            outcome: Outcome::Completed,
             to: None,
         }];
         config.pipelines[0].steps = vec![step];
-        let decision = serde_json::json!({"outcome":"approved", "output":reported_handoff});
+        let decision = serde_json::json!({"outcome":"completed", "output":reported_handoff});
         let response = decision.to_string();
         let mut runtime = Script::new(&[&response, &response, &response]);
         let run = start_pipeline(
@@ -1534,21 +1572,21 @@ fn routed_agent_rework_continues_with_handoff_before_completion() {
     let mut step = config.pipelines[0].steps[2].clone();
     step.transitions = vec![
         baton_core::domain::project::Transition {
-            outcome: Outcome::ReviseBuild,
+            outcome: Outcome::Revise,
             to: Some(step.id.clone()),
         },
         baton_core::domain::project::Transition {
-            outcome: Outcome::Approved,
+            outcome: Outcome::Completed,
             to: None,
         },
     ];
     config.pipelines[0].steps = vec![step];
     let mut runtime = Script::new(&[
-        r#"{"outcome":"revise_build","output":"Tool handoff","final_output_bytes":16385}"#,
-        r#"{"outcome":"revise_build","output":"Second","final_output":""}"#,
-        r#"{"outcome":"revise_build","output":"Third"}"#,
-        r#"{"outcome":"revise_build","output":"Fourth"}"#,
-        r#"{"outcome":"approved","output":"Verified"}"#,
+        r#"{"outcome":"revise","output":"Tool handoff","final_output_bytes":16385}"#,
+        r#"{"outcome":"revise","output":"Second","final_output":""}"#,
+        r#"{"outcome":"revise","output":"Third"}"#,
+        r#"{"outcome":"revise","output":"Fourth"}"#,
+        r#"{"outcome":"completed","output":"Verified"}"#,
     ]);
     runtime.emit_observed_activity = true;
     let run = start_pipeline(
@@ -1561,15 +1599,15 @@ fn routed_agent_rework_continues_with_handoff_before_completion() {
     )
     .unwrap();
     assert_eq!(run.status, Status::Succeeded);
-    assert_eq!(run.steps.len(), 5);
+    assert_eq!(run.steps.len(), 5, "{:#?}", run.steps);
     assert_eq!(run.steps[0].output.as_deref(), Some("Tool handoff"));
     assert_eq!(run.handoff.as_deref(), Some("Verified"));
-    assert_eq!(run.trace.len(), 5);
+    assert_eq!(run.trace.len(), 10);
     assert!(
         run.trace
             .iter()
             .enumerate()
-            .all(|(index, trace)| trace.attempt == Some(index as u32 + 1))
+            .all(|(index, trace)| { trace.attempt == Some((index / 2 + 1) as u32) })
     );
     assert!(
         run.events
@@ -1591,7 +1629,7 @@ fn routed_agent_rework_continues_with_handoff_before_completion() {
             .collect::<Vec<_>>()
     );
     assert_eq!(stored.events, run.events);
-    assert_eq!(run.steps[0].outcome, Some(Outcome::ReviseBuild));
+    assert_eq!(run.steps[0].outcome, Some(Outcome::Revise));
     assert!(
         run.steps[1]
             .input
@@ -1606,7 +1644,7 @@ fn routed_agent_rework_continues_with_handoff_before_completion() {
         runtime
             .allowed
             .iter()
-            .all(|allowed| allowed.contains(&Outcome::ReviseBuild))
+            .all(|allowed| allowed.contains(&Outcome::Revise))
     );
 }
 
@@ -1616,7 +1654,7 @@ fn unconfigured_progress_fails_after_bounded_report_retries() {
     let mut config = config();
     let mut step = config.pipelines[0].steps[2].clone();
     step.transitions = vec![baton_core::domain::project::Transition {
-        outcome: Outcome::Approved,
+        outcome: Outcome::Completed,
         to: None,
     }];
     config.pipelines[0].steps = vec![step];
@@ -1654,11 +1692,12 @@ fn missing_configured_outcome_fails_after_bounded_report_retries() {
     let mut config = config();
     let mut step = config.pipelines[0].steps[2].clone();
     step.transitions = vec![baton_core::domain::project::Transition {
-        outcome: Outcome::Approved,
+        outcome: Outcome::Completed,
         to: None,
     }];
     config.pipelines[0].steps = vec![step];
     let mut runtime = Script::new(&["No structured outcome"; 3]);
+    runtime.omit_outcome = true;
     let run = start_pipeline(
         &config,
         "draft",
@@ -1689,7 +1728,16 @@ fn shell_success_runs_in_task_worktree() {
         command: "test -e .git && echo ok".into(),
         timeout_seconds: None,
     };
-    shell.transitions.clear();
+    shell.transitions = vec![
+        baton_core::domain::project::Transition {
+            outcome: Outcome::Completed,
+            to: None,
+        },
+        baton_core::domain::project::Transition {
+            outcome: Outcome::Failed,
+            to: None,
+        },
+    ];
     pipeline.steps = vec![shell];
     let run = start_pipeline(
         &config,
@@ -1718,7 +1766,12 @@ fn shell_timeout_routes_as_failure() {
         outcome: Outcome::Failed,
         to: Some("build".into()),
     }];
-    pipeline.steps = vec![shell, pipeline.steps[1].clone()];
+    let mut next = pipeline.steps[1].clone();
+    next.transitions = vec![baton_core::domain::project::Transition {
+        outcome: Outcome::Completed,
+        to: None,
+    }];
+    pipeline.steps = vec![shell, next];
     let run = start_pipeline(
         &config,
         "draft",
@@ -1753,7 +1806,12 @@ fn shell_failure_routes_with_output_to_next_step() {
         outcome: Outcome::Failed,
         to: Some("build".into()),
     }];
-    pipeline.steps = vec![shell, pipeline.steps[1].clone()];
+    let mut next = pipeline.steps[1].clone();
+    next.transitions = vec![baton_core::domain::project::Transition {
+        outcome: Outcome::Completed,
+        to: None,
+    }];
+    pipeline.steps = vec![shell, next];
     let mut runtime = Script::new(&["fixed"]);
     let run = start_pipeline(
         &config,
@@ -1802,7 +1860,7 @@ fn configured_factory_reinspection_runs_full_graph_without_duplicate_commit() {
     let initial_outputs = [
         structured_decision("completed", "Inspect existing PR https://github.com/example/repo/pull/42; branch BRANCH; repo example/repo; head HEAD".into()),
         structured_decision("completed", "No new implementation changes; retain branch and PR identity".into()),
-        structured_decision("approved", "Reviewed committed diff against base HEAD; head HEAD".into()),
+        structured_decision("completed", "Reviewed committed diff against base HEAD; head HEAD".into()),
         structured_decision("completed", "No changes to publish; no commit or push; example/repo BRANCH PR URL HEAD".into()),
     ];
     let initial_outputs: Vec<String> = initial_outputs
@@ -1851,7 +1909,7 @@ fn configured_factory_reinspection_runs_full_graph_without_duplicate_commit() {
     let reinspection_outputs = [
         structured_decision("completed", "Reinspect existing PR https://github.com/example/repo/pull/42; branch BRANCH; repo example/repo; head HEAD".into()),
         structured_decision("completed", "No new implementation changes".into()),
-        structured_decision("approved", "Reviewed committed diff against base HEAD; head HEAD".into()),
+        structured_decision("completed", "Reviewed committed diff against base HEAD; head HEAD".into()),
         structured_decision("completed", "No changes to publish; no commit or push; example/repo BRANCH PR URL HEAD".into()),
     ];
     let reinspection_outputs: Vec<String> = reinspection_outputs
@@ -2031,7 +2089,7 @@ fn run_configured_factory_partial_publication(remote_branch_exists: bool) {
             "completed",
             "No new changes; existing reviewed commit present".into(),
         ),
-        structured_decision("approved", review_facts.clone()),
+        structured_decision("completed", review_facts.clone()),
         serde_json::json!({
             "outcome":"blocked",
             "output":format!("Publication failed after local commit {commit_sha} with parent {precommit_head}; remote remains {remote_expected}; push failed; {review_facts}"),
@@ -2130,7 +2188,7 @@ fn run_configured_factory_partial_publication(remote_branch_exists: bool) {
     let mut retry_runtime = Script::new(&retry_refs);
     let completed = resume_human(
         &waiting.id,
-        Outcome::Responded,
+        Outcome::Completed,
         "Retry non-force publication of the existing reviewed commit",
         &mut retry_runtime,
         &repository,
@@ -2212,9 +2270,9 @@ fn configured_factory_allows_only_one_automatic_review_rework_round() {
     let outputs = [
         structured_decision("completed", "Plan".into()),
         structured_decision("completed", "Build".into()),
-        structured_decision("revise_build", "Fix one".into()),
+        structured_decision("revise", "Fix one".into()),
         structured_decision("completed", "Fixed once".into()),
-        structured_decision("revise_build", "Still needs work".into()),
+        structured_decision("revise", "Still needs work".into()),
     ];
     let output_refs = outputs.iter().map(String::as_str).collect::<Vec<_>>();
     let run = start_pipeline(
@@ -2286,12 +2344,9 @@ fn configured_factory_omits_optional_attempt_limits_without_extra_diagnostic_or_
         .iter()
         .find(|step| step.id == "review")
         .unwrap();
-    assert!(
-        !review
-            .transitions
-            .iter()
-            .any(|transition| transition.outcome == Outcome::RevisePlan)
-    );
+    assert!(review.transitions.iter().any(|transition| {
+        transition.outcome == Outcome::Revise && transition.to.as_deref() == Some("build")
+    }));
     let commit = pipeline
         .steps
         .iter()
@@ -2330,7 +2385,7 @@ fn blocked_handoffs_route_to_agent_and_human_and_are_persisted() {
         } else {
             serde_json::json!([
                 {"id":"build", "name":"Build", "type":"agent", "agentId":"writer", "transitions":[{"outcome":"blocked", "to":"assist"}]},
-                {"id":"assist", "name":"Human assistance", "type":"human"}
+                {"id":"assist", "name":"Human assistance", "type":"human", "transitions":[{"outcome":"completed", "to":null}, {"outcome":"failed", "to":null}, {"outcome":"approved", "to":null}]}
             ])
         };
         let config = parse_config(&json.to_string()).unwrap();
@@ -2377,13 +2432,13 @@ fn blocked_step_can_route_to_an_assisting_agent() {
             {"outcome":"blocked", "to":"assist"}, {"outcome":"completed", "to":null}
         ]},
         {"id":"assist", "name":"Assist", "type":"agent", "agentId":"reviewer", "transitions":[
-            {"outcome":"revise_build", "to":"build"}
+            {"outcome":"revise", "to":"build"}
         ]}
     ]);
     let config = parse_config(&json.to_string()).unwrap();
     let mut runtime = Script::new(&[
         r#"{"outcome":"blocked","output":"specific blocker"}"#,
-        r#"{"outcome":"revise_build","output":"specific diagnosis"}"#,
+        r#"{"outcome":"revise","output":"specific diagnosis"}"#,
         r#"{"outcome":"completed","output":"fixed"}"#,
     ]);
     let run = start_pipeline(
@@ -2420,8 +2475,8 @@ fn blocked_step_can_route_to_an_assisting_agent() {
     assert_eq!(fixture.repo().load("agent-assist").unwrap(), run);
 }
 
-const APPROVED: &str = r#"{"outcome":"approved","output":"Ready for a human"}"#;
-const REWORK: &str = r#"{"outcome":"revise_build","output":"Fix the build"}"#;
+const APPROVED: &str = r#"{"outcome":"completed","output":"Ready for a human"}"#;
+const REWORK: &str = r#"{"outcome":"revise","output":"Fix the build"}"#;
 
 #[test]
 fn review_rework_handoffs_and_explicit_approval_survive_restart() {
@@ -2455,7 +2510,7 @@ fn review_rework_handoffs_and_explicit_approval_survive_restart() {
     let rework = waiting
         .steps
         .iter()
-        .find(|s| s.outcome == Some(Outcome::ReviseBuild))
+        .find(|s| s.outcome == Some(Outcome::Revise))
         .unwrap();
     assert_eq!(
         rework.selected_transition.as_ref().unwrap().to.as_deref(),
@@ -2508,7 +2563,7 @@ fn review_rework_handoffs_and_explicit_approval_survive_restart() {
     let repo = fixture.repo();
     repo.recover_interrupted().unwrap();
     assert_eq!(repo.load("review").unwrap(), waiting);
-    assert!(resume_human("review", Outcome::ReviseBuild, "bad", &mut runtime, &repo).is_err());
+    assert!(resume_human("review", Outcome::Revise, "bad", &mut runtime, &repo).is_err());
     assert_eq!(repo.load("review").unwrap(), waiting);
     // A separate process reopens the durable wait, performs startup recovery,
     // and resumes only in response to an explicit human action.
@@ -2555,11 +2610,11 @@ fn repeated_agent_fails_when_runtime_cannot_resume() {
     let mut config = config();
     let mut step = config.pipelines[0].steps[2].clone();
     step.transitions = vec![baton_core::domain::project::Transition {
-        outcome: Outcome::ReviseBuild,
+        outcome: Outcome::Revise,
         to: Some(step.id.clone()),
     }];
     config.pipelines[0].steps = vec![step];
-    let mut runtime = Script::new(&[r#"{"outcome":"revise_build","output":"first"}"#]);
+    let mut runtime = Script::new(&[r#"{"outcome":"revise","output":"first"}"#]);
     runtime.no_session = true;
     let run = start_pipeline(
         &config,
@@ -2587,14 +2642,11 @@ fn review_can_repeat_rework_without_a_traversal_limit() {
     let mut runtime = Script::new(&[
         "plan",
         "build",
-        r#"{"outcome":"revise_plan","output":"New plan"}"#,
-        "new plan",
-        "new build",
-        r#"{"outcome":"revise_build","output":"Fix first issue"}"#,
+        r#"{"outcome":"revise","output":"Fix first issue"}"#,
         "fixed",
-        r#"{"outcome":"revise_build","output":"Fix second issue"}"#,
+        r#"{"outcome":"revise","output":"Fix second issue"}"#,
         "another build",
-        r#"{"outcome":"revise_build","output":"Fix third issue"}"#,
+        r#"{"outcome":"revise","output":"Fix third issue"}"#,
         "final build",
         APPROVED,
     ]);
@@ -2608,10 +2660,10 @@ fn review_can_repeat_rework_without_a_traversal_limit() {
     )
     .unwrap();
     assert_eq!(run.status, Status::WaitingHuman);
-    assert_eq!(runtime.directories.len(), 12);
+    assert_eq!(runtime.directories.len(), 9);
     assert!(run.ended_at.is_none());
     let attempt = run.steps.last().unwrap();
-    assert_eq!(attempt.outcome, Some(Outcome::Approved));
+    assert_eq!(attempt.outcome, Some(Outcome::Completed));
     assert!(attempt.error.is_none());
     fixture.repo().recover_interrupted().unwrap();
     assert_eq!(fixture.repo().load("limit").unwrap(), run);
@@ -2623,7 +2675,7 @@ fn global_attempt_limit_counts_human_visits_across_resume_and_freezes_snapshot()
     let mut cfg = config();
     let mut human = cfg.pipelines[0].steps[3].clone();
     human.transitions = vec![baton_core::domain::project::Transition {
-        outcome: Outcome::Responded,
+        outcome: Outcome::Completed,
         to: Some("human".into()),
     }];
     cfg.pipelines[0].steps = vec![human];
@@ -2645,7 +2697,7 @@ fn global_attempt_limit_counts_human_visits_across_resume_and_freezes_snapshot()
     );
     let resumed = resume_human(
         "global-human",
-        Outcome::Responded,
+        Outcome::Completed,
         "again",
         &mut runtime,
         &fixture.repo(),
@@ -2758,14 +2810,14 @@ fn per_step_attempt_limit_stops_before_the_next_runtime_call_and_persists_reason
     step.id = "review".into();
     step.max_attempts = Some(2);
     step.transitions = vec![baton_core::domain::project::Transition {
-        outcome: Outcome::ReviseBuild,
+        outcome: Outcome::Revise,
         to: Some("review".into()),
     }];
     config.pipelines[0].steps = vec![step];
     let mut runtime = Script::new(&[
-        r#"{"outcome":"revise_build","output":"again"}"#,
-        r#"{"outcome":"revise_build","output":"again"}"#,
-        r#"{"outcome":"revise_build","output":"unexpected third call"}"#,
+        r#"{"outcome":"revise","output":"again"}"#,
+        r#"{"outcome":"revise","output":"again"}"#,
+        r#"{"outcome":"revise","output":"unexpected third call"}"#,
     ]);
     let run = start_pipeline(
         &config,
@@ -2795,16 +2847,19 @@ fn per_step_limits_are_independent_and_reset_for_each_run() {
     first.id = "first".into();
     first.max_attempts = Some(1);
     first.transitions = vec![baton_core::domain::project::Transition {
-        outcome: Outcome::Approved,
+        outcome: Outcome::Completed,
         to: Some("second".into()),
     }];
     let mut second = first.clone();
     second.id = "second".into();
-    second.transitions.clear();
+    second.transitions = vec![baton_core::domain::project::Transition {
+        outcome: Outcome::Completed,
+        to: None,
+    }];
     config.pipelines[0].steps = vec![first, second];
     for id in ["independent-steps-one", "independent-steps-two"] {
         let mut runtime = Script::new(&[
-            r#"{"outcome":"approved","output":"first complete"}"#,
+            r#"{"outcome":"completed","output":"first complete"}"#,
             "second complete",
         ]);
         let run =
@@ -2836,7 +2891,7 @@ fn human_pause_and_resume_retain_the_step_attempt_count() {
     let mut human = cfg.pipelines[0].steps[3].clone();
     human.max_attempts = Some(1);
     human.transitions = vec![baton_core::domain::project::Transition {
-        outcome: Outcome::Responded,
+        outcome: Outcome::Completed,
         to: Some("human".into()),
     }];
     cfg.pipelines[0].steps = vec![human];
@@ -2853,7 +2908,7 @@ fn human_pause_and_resume_retain_the_step_attempt_count() {
     assert_eq!(waiting.status, Status::WaitingHuman);
     let resumed = resume_human(
         "human-limit",
-        Outcome::Responded,
+        Outcome::Completed,
         "continue",
         &mut runtime,
         &fixture.repo(),
@@ -2883,7 +2938,7 @@ fn unknown_outcomes_and_unconfigured_routes_fail_without_advancing() {
         ("missing", r#"{"outcome":"blocked","output":"help"}"#),
         (
             "destination",
-            r#"{"outcome":"approved","output":"bad","to":"finish"}"#,
+            r#"{"outcome":"completed","output":"bad","to":"finish"}"#,
         ),
     ] {
         let fixture = Fixture::new();
@@ -2897,7 +2952,7 @@ fn unknown_outcomes_and_unconfigured_routes_fail_without_advancing() {
             &fixture.repo(),
         )
         .unwrap();
-        assert_eq!(run.status, Status::Failed);
+        assert_eq!(run.status, Status::Failed, "case {id}");
         assert_eq!(runtime.directories.len(), 5);
         assert_eq!(run.steps[2].status, Status::Failed);
         assert!(run.steps[2].error.is_some());
@@ -2914,7 +2969,7 @@ fn invalid_graphs_are_rejected_before_allocating_a_worktree() {
         match change {
             "target" => review.transitions[0].to = Some("missing".into()),
             "duplicate" => review.transitions.push(review.transitions[0].clone()),
-            "human" => cfg.pipelines[0].steps[3].transitions[0].outcome = Outcome::RevisePlan,
+            "human" => cfg.pipelines[0].steps[3].transitions[0].outcome = Outcome::Revise,
             _ => unreachable!(),
         }
         assert!(
@@ -2954,14 +3009,14 @@ fn rejection_is_terminal_and_wait_cannot_resume_in_a_different_worktree() {
     repo.save(&waiting).unwrap();
     let rejected = resume_human(
         "reject",
-        Outcome::Rejected,
+        Outcome::Failed,
         "Needs manual work",
         &mut runtime,
         &repo,
     )
     .unwrap();
     assert_eq!(rejected.status, Status::Failed);
-    assert_eq!(rejected.steps[3].outcome, Some(Outcome::Rejected));
+    assert_eq!(rejected.steps[3].outcome, Some(Outcome::Failed));
     assert_eq!(runtime.directories.len(), 3);
 }
 
@@ -2977,7 +3032,7 @@ async fn human_action_api_exposes_graph_history_and_explicit_abort() {
     let mut human = cfg.pipelines[0].steps[3].clone();
     human
         .transitions
-        .retain(|t| t.outcome != Outcome::Responded);
+        .retain(|t| t.outcome != Outcome::Completed);
     for t in &mut human.transitions {
         t.to = None;
     }
@@ -3016,8 +3071,8 @@ async fn human_action_api_exposes_graph_history_and_explicit_abort() {
         "human"
     );
     for (outcome, status) in [
-        ("responded", StatusCode::BAD_REQUEST),
-        ("revise_plan", StatusCode::BAD_REQUEST),
+        ("completed", StatusCode::BAD_REQUEST),
+        ("revise", StatusCode::BAD_REQUEST),
         ("approved", StatusCode::OK),
         ("approved", StatusCode::CONFLICT),
     ] {

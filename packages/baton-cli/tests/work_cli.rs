@@ -83,7 +83,7 @@ fn automatic_run_executes_managed_pipeline_with_fake_runtime() {
     }
     fs::write(
         fixture.path.join(".baton/pipelines/factory.yml"),
-        "---\nid: factory\nsteps:\n- id: execute\n  name: Execute\n  agentId: implementer\n  transitions:\n  - outcome: completed\n    to: human\n  type: agent\n- id: human\n  name: Human\n  type: human\n",
+        "---\nid: factory\nsteps:\n- id: execute\n  name: Execute\n  agentId: implementer\n  transitions:\n  - outcome: completed\n    to: human\n  type: agent\n- id: human\n  name: Human\n  transitions:\n  - outcome: approved\n    to: null\n  - outcome: failed\n    to: null\n  - outcome: completed\n    to: null\n  type: human\n",
     )
     .unwrap();
     let git = Command::new("git")
@@ -133,7 +133,7 @@ fn automatic_run_pause_can_be_resolved_through_server_api() {
     }
     fs::write(
         fixture.path.join(".baton/pipelines/factory.yml"),
-        "---\nid: factory\nsteps:\n- id: execute\n  name: Execute\n  agentId: implementer\n  transitions:\n  - outcome: completed\n    to: human\n  type: agent\n- id: human\n  name: Human\n  type: human\n",
+        "---\nid: factory\nsteps:\n- id: execute\n  name: Execute\n  agentId: implementer\n  transitions:\n  - outcome: completed\n    to: human\n  type: agent\n- id: human\n  name: Human\n  transitions:\n  - outcome: approved\n    to: null\n  - outcome: failed\n    to: null\n  - outcome: completed\n    to: null\n  type: human\n",
     )
     .unwrap();
     let git = Command::new("git")
@@ -275,7 +275,7 @@ mkdir -p "$session"
 prompt=$(cat)
 printf '%s\\n' "$prompt" >> "$session/inputs"
 printf '{"type":"session","id":"%s","cwd":"%s"}\n{"type":"message","message":{"role":"user","content":"prior-conversation"}}\n{"type":"message","message":{"role":"assistant"}}\n' "$id" "$PWD" > "$session/test_$id.jsonl"
-printf '{"outcome":"completed","summary":"TOOL HANDOFF","structured_handoff":{"version":1,"summary":"TOOL HANDOFF"}}' > "$BATON_PI_OUTCOME_FILE"
+printf '{"loop_complete":true,"outcome":"completed","summary":"TOOL HANDOFF","structured_handoff":{"version":1,"summary":"TOOL HANDOFF"}}' > "$BATON_PI_OUTCOME_FILE"
 printf 'FINAL ANSWER'
 "##).unwrap();
     fs::set_permissions(&pi, fs::Permissions::from_mode(0o755)).unwrap();
@@ -344,7 +344,7 @@ mkdir -p "$session_dir"
 if [ -z "$existing" ]; then
   printf '{"type":"session","id":"%s","cwd":"%s"}\n{"type":"message","message":{"role":"user"}}\n{"type":"message","message":{"role":"assistant"}}\n' "$session_id" "$PWD" > "$session_dir/session_$session_id.jsonl"
 fi
-printf '{"outcome":"completed","summary":"agent summary","structured_handoff":{"version":1,"summary":"agent summary"}}' > "$BATON_PI_OUTCOME_FILE"
+printf '{"loop_complete":true,"outcome":"completed","summary":"agent summary","structured_handoff":{"version":1,"summary":"agent summary"}}' > "$BATON_PI_OUTCOME_FILE"
 printf 'completed'
 "##,
     )
@@ -492,7 +492,7 @@ exit 1
         &json!({
             "schemaVersion":7,
             "agents":[{"id":"worker","systemPrompt":"Implement","provider":"pi","skillIds":[],"allowedTools":["report_outcome"]}],
-            "pipelines":[{"id":"factory","steps":[{"id":"build","name":"Build","type":"agent","agentId":"worker"}]}]
+            "pipelines":[{"id":"factory","steps":[{"id":"build","name":"Build","type":"agent","agentId":"worker","transitions":[{"outcome":"completed","to":null}]}]}]
         }),
     );
     let run = f.value(&["start", "--issue", "Implement feature"]);
@@ -608,6 +608,12 @@ fn progress_is_read_only_and_never_returns_runtime_trace_strings() {
     fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
     let model = f.value(&["progress", "--run", id]);
     assert_eq!(model["activity"], "Agent activity");
+    record["trace"].as_array_mut().unwrap().last_mut().unwrap()["kind"] = json!("ralphIteration");
+    record["trace"].as_array_mut().unwrap().last_mut().unwrap()["content"] =
+        json!("Ralph loop 2/100");
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let loop_progress = f.value(&["progress", "--run", id]);
+    assert_eq!(loop_progress["activity"], "Ralph loop 2/100");
     record["steps"].as_array_mut().unwrap().last_mut().unwrap()["attempt"] = json!(2);
     record["trace"].as_array_mut().unwrap().push(json!({
         "attempt": 1,
@@ -675,7 +681,7 @@ fn cli_execute_runs_runtime_and_saves_result_across_processes() {
         &json!({
             "schemaVersion": 7,
             "agents": [{"id":"worker", "systemPrompt":"Implement", "provider":"fake", "skillIds":[]}],
-            "pipelines": [{"id":"factory", "steps":[{"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "includeTask":true}]}]
+            "pipelines": [{"id":"factory", "steps":[{"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "includeTask":true, "transitions":[{"outcome":"completed", "to":null}]}]}]
         }),
     );
     let start = f.value(&["start", "--issue", "Implement feature"]);
@@ -769,7 +775,7 @@ async fn cli_executes_rig_against_local_ollama_provider() {
             let body = if request.contains("Missing outcome") || last_role == Some("tool") {
                 "data: {\"id\":\"test\",\"object\":\"chat.completion.chunk\",\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Rig finished\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"test\",\"object\":\"chat.completion.chunk\",\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
             } else {
-                "data: {\"id\":\"test\",\"object\":\"chat.completion.chunk\",\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_report\",\"type\":\"function\",\"function\":{\"name\":\"report_outcome\",\"arguments\":\"{\\\"outcome\\\":\\\"completed\\\",\\\"summary\\\":\\\"done\\\",\\\"structured_handoff\\\":{\\\"version\\\":1,\\\"summary\\\":\\\"done\\\"}}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"test\",\"object\":\"chat.completion.chunk\",\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+                "data: {\"id\":\"test\",\"object\":\"chat.completion.chunk\",\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_report\",\"type\":\"function\",\"function\":{\"name\":\"report_outcome\",\"arguments\":\"{\\\"loop_complete\\\":true,\\\"outcome\\\":\\\"completed\\\",\\\"summary\\\":\\\"done\\\",\\\"structured_handoff\\\":{\\\"version\\\":1,\\\"summary\\\":\\\"done\\\"}}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"test\",\"object\":\"chat.completion.chunk\",\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
             };
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
             requests.push(request);
@@ -808,7 +814,7 @@ async fn cli_executes_rig_against_local_ollama_provider() {
                 {"id":"missing", "systemPrompt":"Work", "provider":"rig", "model":"ollama/test", "credentialId":"local", "skillIds":[], "allowedTools":["report_outcome"]}
             ],
             "pipelines": [
-                {"id":"factory", "steps":[{"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "includeTask":true}, {"id":"human", "name":"Feedback", "type":"human"}, {"id":"continue", "name":"Continue", "type":"agent", "agentId":"worker"}, {"id":"review", "name":"Review", "type":"agent", "agentId":"reviewer"}]},
+                {"id":"factory", "steps":[{"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "includeTask":true, "transitions":[{"outcome":"completed","to":"human"}]}, {"id":"human", "name":"Feedback", "type":"human", "transitions":[{"outcome":"completed","to":"continue"},{"outcome":"approved","to":null},{"outcome":"failed","to":null}]}, {"id":"continue", "name":"Continue", "type":"agent", "agentId":"worker", "transitions":[{"outcome":"completed","to":"review"}]}, {"id":"review", "name":"Review", "type":"agent", "agentId":"reviewer", "transitions":[{"outcome":"completed","to":null}]}]},
                 {"id":"missing", "steps":[{"id":"work", "name":"Work", "type":"agent", "agentId":"missing", "includeTask":true, "transitions":[{"outcome":"completed", "to":null}]}]}
             ]
         }),
@@ -884,7 +890,7 @@ async fn cli_executes_rig_against_local_ollama_provider() {
         "runtime activity event was not persisted before provider release"
     );
     let response = f.path.join("human-response.json");
-    fs::write(&response, json!({"revision":1,"stepId":"human","attempt":2,"outcome":"responded","response":"Include the human feedback"}).to_string()).unwrap();
+    fs::write(&response, json!({"revision":1,"stepId":"human","attempt":2,"outcome":"completed","response":"Include the human feedback"}).to_string()).unwrap();
     assert_eq!(
         f.value(&[
             "respond",
@@ -1008,7 +1014,7 @@ async fn cli_executes_rig_against_local_ollama_provider() {
         status["steps"][0]["output"]
             .as_str()
             .unwrap()
-            .contains("Rig finished")
+            .contains("done")
     );
     assert!(!status["trace"].as_array().unwrap().is_empty());
     assert_eq!(status["steps"][0]["model"], "ollama/test");

@@ -54,9 +54,9 @@ pub fn prepare_human_resume(
     }
     if !matches!(
         outcome,
-        Outcome::Approved | Outcome::Rejected | Outcome::Responded
+        Outcome::Approved | Outcome::Completed | Outcome::Failed
     ) {
-        return Err("Expected approved, rejected, or responded human action".into());
+        return Err("Expected approved, completed, or failed human action".into());
     }
     if response.len() > MAX_HANDOFF_BYTES {
         return Err("Response exceeds 16384 bytes".into());
@@ -82,7 +82,7 @@ pub fn prepare_human_resume(
                 .is_some_and(|message| message.starts_with("Possible unproductive loop:"))
         });
     if loop_pause {
-        if outcome != Outcome::Responded {
+        if outcome != Outcome::Completed {
             return Err("Expected a response to continue the paused run".into());
         }
         let workspace = run.worktree.as_ref().ok_or("Missing isolated worktree")?;

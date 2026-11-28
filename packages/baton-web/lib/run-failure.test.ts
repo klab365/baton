@@ -32,7 +32,7 @@ describe("runFailure", () => {
 			attempt: 3,
 		});
 	});
-	test("explains a terminal rejection even when the step succeeded", () => {
+	test("explains a terminal failure even when the step succeeded", () => {
 		expect(
 			runFailure({
 				status: "failed",
@@ -41,14 +41,14 @@ describe("runFailure", () => {
 						attempt: 2,
 						stepId: "approval",
 						status: "succeeded",
-						outcome: "rejected",
+						outcome: "failed",
 						output: "Not ready",
 						selectedTransition: { to: null },
 					},
 				],
 			}),
 		).toEqual({
-			title: "Run ended: rejected",
+			title: "Run ended: failed",
 			detail: "Not ready",
 			attempt: 2,
 		});

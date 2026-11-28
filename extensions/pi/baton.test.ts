@@ -522,7 +522,7 @@ const human = {
 	status: "waitingHuman",
 	step: { id: "help", name: "Help", human: true },
 	attempt: 3,
-	allowedOutcomes: ["approved", "rejected"],
+	allowedOutcomes: ["approved", "failed", "completed"],
 	lastResult: { stepId: "build", attempt: 2, output: "Please approve" },
 };
 
@@ -684,7 +684,7 @@ test("makes a human handoff prominent with decisions and resume instructions", a
 	const messages: string[] = [];
 	await drive("run-1", async () => human, ui(), (text) => messages.push(text));
 	expect(messages[0]).toContain("Waiting for your decision");
-	expect(messages[0]).toContain("approved, rejected");
+	expect(messages[0]).toContain("approved, failed, completed");
 	expect(messages[0]).toContain("resume run-1");
 });
 

@@ -33,7 +33,7 @@ test("pipeline editor defaults global attempts to 50 and saves an edited limit",
 									type: "agent",
 									agentId: "builder",
 									prompt: "",
-									transitions: [],
+									transitions: [{ outcome: "completed", to: null }],
 								},
 							],
 						},
@@ -91,7 +91,7 @@ test("pipeline attempt limit rejects empty, zero, out-of-range and fractional va
 									type: "agent",
 									agentId: "builder",
 									prompt: "",
-									transitions: [],
+									transitions: [{ outcome: "completed", to: null }],
 								},
 							],
 						},
@@ -147,7 +147,7 @@ test("changing step type preserves its per-step attempt limit", async ({
 									agentId: "builder",
 									prompt: "",
 									maxAttempts: 3,
-									transitions: [],
+									transitions: [{ outcome: "completed", to: null }],
 								},
 							],
 						},
@@ -167,6 +167,7 @@ test("changing step type preserves its per-step attempt limit", async ({
 	await page.getByRole("button", { name: "Build", exact: true }).click();
 	await page.getByLabel("Step type").click();
 	await page.getByRole("option", { name: "Human wait" }).click();
+	await page.getByRole("button", { name: "Add conditional route" }).click();
 	await page.getByRole("button", { name: "Save changes" }).click();
 	await expect(page.getByRole("status")).toContainText("Pipeline saved");
 	expect(saved).toMatchObject({
@@ -206,7 +207,7 @@ test("pipeline editor defaults to omitting the task and saves the selected setti
 									type: "agent",
 									agentId: "builder",
 									prompt: "",
-									transitions: [],
+									transitions: [{ outcome: "completed", to: null }],
 								},
 							],
 						},
