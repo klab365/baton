@@ -99,12 +99,12 @@ test("explains an escalated loop and sends human guidance", async ({
 				agentId: "reviewer",
 				attempt: 3,
 				status: "succeeded",
-				outcome: "rejected",
+				outcome: "revise",
 				output: "Missing test",
 			},
 		],
 		trace: [],
-		pendingActions: ["responded"],
+		pendingActions: ["completed"],
 		configSnapshot: null,
 	};
 	let response = "";

@@ -21,12 +21,9 @@ import type { Outcome } from "../../lib/generated/Outcome";
 const outcomes: Outcome[] = [
 	"completed",
 	"approved",
-	"revise_build",
-	"revise_plan",
+	"revise",
 	"blocked",
 	"failed",
-	"rejected",
-	"responded",
 ];
 type PipelineConfiguration = {
 	revision: string;
@@ -163,7 +160,7 @@ async function save(remove = false) {
     <div class="editor-placeholder"><div class="placeholder-icon"><Box size={28} /></div><h2>Select a pipeline to edit</h2><p>Choose a pipeline from the library, or create a new one.</p></div>
    {:else}
     <form onsubmit={(event) => { event.preventDefault(); save(); }}>
-     <div class="editor-toolbar"><div class="editor-title-fields"><span class="eyebrow">{editing ? "Editing pipeline" : "New pipeline"}</span><Field label="Pipeline ID" for="pipeline-name" required>{#snippet children({ describedBy })}<input id="pipeline-name" value={draft?.id ?? ""} oninput={(event) => { if (draft) draft.id = event.currentTarget.value; }} required aria-describedby={describedBy} disabled={busy || editing} placeholder="e.g. product-delivery" />{/snippet}</Field></div><div class="toolbar-actions"><Button variant="secondary" disabled={busy} onclick={() => { draft = null; error = ""; }}>Cancel</Button><Button type="submit" loading={busy} disabled={!draft.steps.length}>Save changes</Button></div></div>
+     <div class="editor-toolbar"><div class="editor-title-fields"><span class="eyebrow">{editing ? "Editing pipeline" : "New pipeline"}</span><Field label="Pipeline ID" for="pipeline-name" required>{#snippet children({ describedBy })}<input id="pipeline-name" value={draft?.id ?? ""} oninput={(event) => { if (draft) draft.id = event.currentTarget.value; }} required aria-describedby={describedBy} disabled={busy || editing} placeholder="e.g. product-delivery" />{/snippet}</Field></div><div class="toolbar-actions"><Button variant="secondary" disabled={busy} onclick={() => { draft = null; error = ""; }}>Cancel</Button><Button type="submit" loading={busy} disabled={!draft.steps.length || draft.steps.some((step) => step.transitions.length === 0)}>Save changes</Button></div></div>
      <Field label="Maximum pipeline attempts" for="pipeline-max-attempts" hint="Default 50. Counts every started agent, shell, and human visit; failed and interrupted visits count.">{#snippet children({ describedBy })}<input id="pipeline-max-attempts" type="number" min="1" max="1000" step="1" value={draft?.maxAttempts ?? 50} oninput={(event) => { if (draft) draft.maxAttempts = Number(event.currentTarget.value); }} aria-describedby={describedBy} disabled={busy} required />{/snippet}</Field>
      <div class="flow-caption"><span>Task input</span><span>Each step hands its result to the next</span><span>Final output</span></div>
      <ol class="step-flow" aria-label="Ordered pipeline steps">
@@ -182,13 +179,13 @@ async function save(remove = false) {
           {#if step.type === "agent"}<Field label="Original task" for={`include-task-${step.id}`} hint="Controls newly supplied context; an existing agent session may retain earlier information.">{#snippet children({ describedBy, invalid })}<ResourceSelect id={`include-task-${step.id}`} value={step.includeTask === true ? "include" : "omit"} items={[{ id: "include", name: "Include original task" }, { id: "omit", name: "Omit original task" }]} label="Original task context" placeholder="Select task context" {describedBy} {invalid} disabled={busy} onValueChange={(value) => step.includeTask = value === "include"} />{/snippet}</Field>{/if}
           {#if step.type === "agent"}<div class="step-full-width"><Field label="Step prompt" for={`prompt-${step.id}`} hint="Instructions for this step, in addition to the agent’s instructions, task, and handoff.">{#snippet children({ describedBy })}<MultilineInput id={`prompt-${step.id}`} bind:value={step.prompt} rows={4} disabled={busy} {describedBy} placeholder="What should the agent do in this step?" />{/snippet}</Field></div>{/if}
           <section class="transition-editor" aria-labelledby={`routing-${step.id}`}>
-            <header class="transition-heading"><div><span class="eyebrow">Routing</span><h3 id={`routing-${step.id}`}>What happens next?</h3><p>Without a route, this step continues to the next step automatically.</p></div></header>
+            <header class="transition-heading"><div><span class="eyebrow">Routing</span><h3 id={`routing-${step.id}`}>What happens next?</h3><p>Define explicit outcomes and destinations for every step.</p></div></header>
             {#if step.transitions.length}
               <ol class="transition-list" aria-label="Explicit transitions">
               {#each step.transitions as transition, routeIndex}
                 <li class="transition-card">
                   <span class="route-number">Route {routeIndex + 1}</span>
-                  <Field label="When the outcome is" for={`outcome-${step.id}-${routeIndex}`}>{#snippet children({ describedBy, invalid })}<ResourceSelect id={`outcome-${step.id}-${routeIndex}`} bind:value={transition.outcome} items={outcomes.filter((outcome) => step.type === "shell" ? ["completed", "failed"].includes(outcome) : step.type !== "human" || ["approved", "rejected", "responded"].includes(outcome)).map((outcome) => ({ id: outcome, name: outcome.replaceAll("_", " ") }))} placeholder="Select an outcome" label="Outcomes" {describedBy} {invalid} disabled={busy} />{/snippet}</Field>
+                  <Field label="When the outcome is" for={`outcome-${step.id}-${routeIndex}`}>{#snippet children({ describedBy, invalid })}<ResourceSelect id={`outcome-${step.id}-${routeIndex}`} bind:value={transition.outcome} items={outcomes.filter((outcome) => step.type === "human" ? ["approved", "completed", "failed"].includes(outcome) : step.type === "shell" ? ["completed", "failed"].includes(outcome) : ["completed", "blocked", "failed", "revise"].includes(outcome)).map((outcome) => ({ id: outcome, name: outcome.replaceAll("_", " ") }))} placeholder="Select an outcome" label="Outcomes" {describedBy} {invalid} disabled={busy} />{/snippet}</Field>
                   <div class="route-arrow" aria-hidden="true">→</div>
                   <Field label="Send the task to" for={`target-${step.id}-${routeIndex}`}>{#snippet children({ describedBy, invalid })}<ResourceSelect id={`target-${step.id}-${routeIndex}`} value={transition.to ?? "__end__"} items={[{ id: "__end__", name: "End run" }, ...(draft?.steps ?? []).map((target) => ({ id: target.id, name: target.name || target.id }))]} placeholder="Select a destination" label="Destinations" {describedBy} {invalid} disabled={busy} onValueChange={(value) => transition.to = value === "__end__" ? null : value} />{/snippet}</Field>
                   <button class="remove-route" type="button" aria-label={`Remove route ${routeIndex + 1}`} disabled={busy} onclick={() => { step.transitions = step.transitions.filter((_, i) => i !== routeIndex); }}><Trash2 size={15} /></button>
@@ -196,7 +193,7 @@ async function save(remove = false) {
               {/each}
               </ol>
             {:else}
-              <div class="sequential-route"><span>Default path</span><strong>Continue to the next step</strong></div>
+              <div class="sequential-route"><span>Missing routes</span><strong>Add an explicit route before saving.</strong></div>
             {/if}
             <Button variant="secondary" disabled={busy} onclick={() => { step.transitions.push({ outcome: step.type === "human" ? "approved" : "completed", to: null }); }}>Add conditional route</Button>
           </section>

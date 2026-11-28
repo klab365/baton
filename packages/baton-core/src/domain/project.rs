@@ -258,14 +258,15 @@ impl PipelineStep {
 pub enum Outcome {
     /// Retained only to deserialize outcomes recorded by older runs.
     Progress,
+    // Legacy names deserialize to these generic outcomes and serialize canonically.
+    #[serde(alias = "responded")]
     Completed,
     Approved,
-    ReviseBuild,
-    RevisePlan,
+    #[serde(alias = "revise_build", alias = "revise_plan")]
+    Revise,
     Blocked,
+    #[serde(alias = "rejected")]
     Failed,
-    Rejected,
-    Responded,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -360,6 +361,9 @@ impl ProjectConfig {
             }
             for step in &pipeline.steps {
                 let step_path = format!("{path}.steps[{}]", step.id);
+                if step.transitions.is_empty() {
+                    return Err(format!("{step_path}: at least one transition is required"));
+                }
                 if step
                     .max_attempts
                     .is_some_and(|limit| !(1..=100).contains(&limit))
@@ -410,14 +414,25 @@ impl ProjectConfig {
                             "{step_path}: shell transitions require completed or failed"
                         ));
                     }
-                    if step.is_human()
-                        && !matches!(
+                    let valid_outcome = if step.is_human() {
+                        matches!(
                             transition.outcome,
-                            Outcome::Approved | Outcome::Rejected | Outcome::Responded
+                            Outcome::Approved | Outcome::Completed | Outcome::Failed
                         )
-                    {
+                    } else if step.command().is_some() {
+                        matches!(transition.outcome, Outcome::Completed | Outcome::Failed)
+                    } else {
+                        matches!(
+                            transition.outcome,
+                            Outcome::Completed
+                                | Outcome::Blocked
+                                | Outcome::Failed
+                                | Outcome::Revise
+                        )
+                    };
+                    if !valid_outcome {
                         return Err(format!(
-                            "{step_path}: human transitions require approved, rejected, or responded"
+                            "{step_path}: outcome is not valid for this step type"
                         ));
                     }
                     if outcomes.contains(&transition.outcome) {
@@ -544,7 +559,86 @@ fn parse_snapshot(mut value: serde_json::Value) -> Result<ProjectConfig, String>
             }
         }
     }
+    migrate_snapshot_transitions(&mut value);
     parse_config(&value.to_string())
+}
+
+fn migrate_snapshot_transitions(value: &mut serde_json::Value) {
+    let Some(pipelines) = value
+        .get_mut("pipelines")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for pipeline in pipelines {
+        let Some(steps) = pipeline
+            .get_mut("steps")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        let ids = steps
+            .iter()
+            .map(|step| step.get("id").cloned().unwrap_or_default())
+            .collect::<Vec<_>>();
+        for (index, step) in steps.iter_mut().enumerate() {
+            let step_type = step
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if let Some(edges) = step
+                .get_mut("transitions")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for edge in edges.iter_mut() {
+                    let Some(outcome) = edge.get("outcome").and_then(serde_json::Value::as_str)
+                    else {
+                        continue;
+                    };
+                    let canonical = match (step_type.as_deref(), outcome) {
+                        (Some("agent"), "approved") => "completed",
+                        (_, "revise_build" | "revise_plan") => "revise",
+                        (_, "responded") => "completed",
+                        (_, "rejected") => "failed",
+                        _ => continue,
+                    };
+                    edge["outcome"] = serde_json::Value::String(canonical.into());
+                }
+                // Old role-specific revise edges collapse; keep the first explicit destination.
+                let mut outcomes = HashSet::new();
+                edges.retain(|edge| {
+                    let Some(outcome) = edge.get("outcome").and_then(serde_json::Value::as_str)
+                    else {
+                        return true;
+                    };
+                    outcomes.insert(outcome.to_owned())
+                });
+                if !edges.is_empty() {
+                    continue;
+                }
+            }
+            let next = ids
+                .get(index + 1)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let edge = |outcome: &str, to: serde_json::Value| serde_json::json!({"outcome": outcome, "to": to});
+            let transitions = match step.get("type").and_then(serde_json::Value::as_str) {
+                Some("human") => vec![
+                    edge("approved", next.clone()),
+                    edge("completed", next),
+                    edge("failed", serde_json::Value::Null),
+                ],
+                Some("shell") => vec![
+                    edge("completed", next),
+                    edge("failed", serde_json::Value::Null),
+                ],
+                _ => vec![edge("completed", next)],
+            };
+            if let Some(object) = step.as_object_mut() {
+                object.insert("transitions".into(), serde_json::Value::Array(transitions));
+            }
+        }
+    }
 }
 
 /// Read historical snapshots without accepting legacy step syntax in new configuration.
@@ -579,6 +673,28 @@ pub fn parse_config(contents: &str) -> Result<ProjectConfig, String> {
     }
     let mut value: serde_json::Value = serde_json::from_str(contents)
         .map_err(|error| format!("Invalid project configuration: {error}"))?;
+    if value
+        .get("pipelines")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|pipeline| pipeline.get("steps").and_then(serde_json::Value::as_array))
+        .flatten()
+        .filter_map(|step| {
+            step.get("transitions")
+                .and_then(serde_json::Value::as_array)
+        })
+        .flatten()
+        .filter_map(|edge| edge.get("outcome").and_then(serde_json::Value::as_str))
+        .any(|outcome| {
+            matches!(
+                outcome,
+                "revise_build" | "revise_plan" | "responded" | "rejected"
+            )
+        })
+    {
+        return Err("Legacy outcomes are not supported in new pipeline configuration; use completed, revise, or failed".into());
+    }
     if value
         .get("skills")
         .and_then(serde_json::Value::as_array)
@@ -637,6 +753,78 @@ mod project_identity_tests {
     use super::parse_config;
 
     #[test]
+    fn legacy_outcomes_deserialize_to_generic_variants() {
+        use super::Outcome;
+        for (legacy, expected) in [
+            ("revise_build", Outcome::Revise),
+            ("revise_plan", Outcome::Revise),
+            ("responded", Outcome::Completed),
+            ("rejected", Outcome::Failed),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<Outcome>(&format!("\"{legacy}\"")).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_outcome_names_are_rejected_in_new_configuration() {
+        let config = serde_json::json!({
+            "schemaVersion": 7,
+            "agents": [{"id":"worker","systemPrompt":"work","skillIds":[]}],
+            "pipelines": [{"id":"p","steps":[{"id":"a","name":"A","type":"agent","agentId":"worker","transitions":[{"outcome":"revise_build","to":null}]}]}]
+        });
+        assert!(
+            parse_config(&config.to_string())
+                .unwrap_err()
+                .contains("Legacy outcomes are not supported")
+        );
+    }
+
+    #[test]
+    fn historical_outcome_names_collapse_to_generic_snapshot_routes() {
+        let mut snapshot = serde_json::json!({
+            "pipelines": [{"steps": [
+                {"id":"review", "type":"agent", "transitions":[
+                    {"outcome":"approved", "to":"approval"},
+                    {"outcome":"revise_build", "to":"build"},
+                    {"outcome":"revise_plan", "to":"plan"}
+                ]},
+                {"id":"help", "type":"human", "transitions":[
+                    {"outcome":"responded", "to":"build"},
+                    {"outcome":"rejected", "to":null}
+                ]}
+            ]}]
+        });
+        super::migrate_snapshot_transitions(&mut snapshot);
+        let steps = snapshot["pipelines"][0]["steps"].as_array().unwrap();
+        assert_eq!(steps[0]["transitions"].as_array().unwrap().len(), 2);
+        assert_eq!(steps[0]["transitions"][0]["outcome"], "completed");
+        assert_eq!(steps[0]["transitions"][1]["outcome"], "revise");
+        assert_eq!(steps[1]["transitions"][0]["outcome"], "completed");
+        assert_eq!(steps[1]["transitions"][1]["outcome"], "failed");
+
+        let mut snapshot: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixture_config.json")).unwrap();
+        snapshot["pipelines"][0]["steps"][1]["transitions"] = serde_json::json!([
+            {"outcome":"approved", "to":null},
+            {"outcome":"revise_build", "to":"write"},
+            {"outcome":"revise_plan", "to":"write"}
+        ]);
+        let parsed = super::parse_snapshot(snapshot).unwrap();
+        assert_eq!(parsed.pipelines[0].steps[1].transitions.len(), 2);
+        assert_eq!(
+            parsed.pipelines[0].steps[1].transitions[0].outcome,
+            super::Outcome::Completed
+        );
+        assert_eq!(
+            parsed.pipelines[0].steps[1].transitions[1].outcome,
+            super::Outcome::Revise
+        );
+    }
+
+    #[test]
     fn legacy_run_snapshots_are_read_and_written_with_explicit_types() {
         use crate::domain::pipeline::PipelineRun;
         let snapshot = serde_json::json!({
@@ -662,6 +850,14 @@ mod project_identity_tests {
             ["agent", "human", "shell"]
         );
         assert!(steps.iter().all(|step| step.get("human").is_none()));
+        assert!(
+            steps
+                .iter()
+                .all(|step| !step["transitions"].as_array().unwrap().is_empty())
+        );
+        assert_eq!(steps[0]["transitions"][0]["to"], "h");
+        assert_eq!(steps[1]["transitions"][0]["to"], "s");
+        assert_eq!(steps[2]["transitions"][0]["to"], serde_json::Value::Null);
         let mut invalid = run;
         invalid["configSnapshot"]["pipelines"][0]["steps"][1]["agentId"] = "worker".into();
         assert!(serde_json::from_value::<PipelineRun>(invalid).is_err());

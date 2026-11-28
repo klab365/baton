@@ -62,9 +62,6 @@ fn configure_fake(directory: &std::path::Path) {
     }
     let steps = config["pipelines"][0]["steps"].as_array_mut().unwrap();
     steps.retain(|step| step["id"] == "write" || step["id"] == "review");
-    for step in steps {
-        step["transitions"] = serde_json::json!([]);
-    }
     common::write_config(directory, &config);
 }
 fn input(title: &str) -> Body {
@@ -213,6 +210,8 @@ async fn task_completes_after_human_approval_and_repairs_stale_status() {
         .as_object_mut()
         .unwrap()
         .remove("agentId");
+    config["pipelines"][0]["steps"][1]["transitions"] =
+        serde_json::json!([{"outcome":"approved", "to":null}]);
     common::write_config(&directory, &config);
     let app = router(AppState::new(directory.clone()));
     let response = app

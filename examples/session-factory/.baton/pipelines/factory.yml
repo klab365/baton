@@ -5,17 +5,27 @@ steps:
   name: Plan, implement and verify
   agentId: implementer
   includeTask: true
+  transitions:
+  - outcome: completed
+    to: review
   type: agent
 - id: review
   name: Review against issue acceptance criteria
   agentId: reviewer
   includeTask: true
   transitions:
-  - outcome: approved
+  - outcome: completed
     to: human
-  - outcome: revise_build
+  - outcome: revise
     to: build
   type: agent
 - id: human
   name: Human acceptance
+  transitions:
+  - outcome: approved
+    to: null
+  - outcome: failed
+    to: null
+  - outcome: completed
+    to: null
   type: human

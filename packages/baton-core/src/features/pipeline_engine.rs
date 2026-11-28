@@ -811,49 +811,6 @@ fn carried_structured_handoff(
     }))
 }
 
-fn gate_approved_outcome(
-    run: &PipelineRun,
-    step: &PipelineStep,
-    outcome: Outcome,
-    mut output: String,
-) -> Result<(Outcome, String), String> {
-    if outcome != Outcome::Approved {
-        return Ok((outcome, output));
-    }
-    let open_findings = carried_structured_handoff(run)?
-        .map(|handoff| {
-            handoff
-                .report
-                .findings
-                .into_iter()
-                .filter(|finding| finding.status == crate::domain::pipeline::FindingStatus::Open)
-                .map(|finding| finding.id)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if open_findings.is_empty() {
-        return Ok((outcome, output));
-    }
-
-    let message = format!(
-        "Baton approval gate: unresolved structured finding(s): {}",
-        open_findings.join(", ")
-    );
-    if step
-        .transitions
-        .iter()
-        .any(|transition| transition.outcome == Outcome::ReviseBuild)
-    {
-        output.push_str("\n\n");
-        output.push_str(&message);
-        return Ok((Outcome::ReviseBuild, output));
-    }
-    Err(format!(
-        "{message}; no revise_build transition is configured for step {}",
-        step.id
-    ))
-}
-
 pub fn step_input(
     run: &PipelineRun,
     pipeline: &crate::domain::project::Pipeline,
@@ -971,7 +928,7 @@ pub(crate) fn repeated_blocker(
             .steps
             .iter()
             .any(|step| step.is_human() && step.id == attempt.step_id)
-            && attempt.outcome == Some(Outcome::Responded)
+            && attempt.outcome == Some(Outcome::Completed)
         {
             human_responded = true;
         }
@@ -1003,7 +960,7 @@ fn repeated_unresolved_count(
     let current = &run.steps[index];
     if !matches!(
         current.outcome,
-        Some(Outcome::Blocked | Outcome::Rejected | Outcome::ReviseBuild | Outcome::RevisePlan)
+        Some(Outcome::Blocked | Outcome::Failed | Outcome::Revise)
     ) {
         return 0;
     }
@@ -1033,7 +990,7 @@ fn repeated_unresolved_count(
             .steps
             .iter()
             .any(|step| step.id == attempt.step_id && step.is_human())
-            && attempt.outcome == Some(Outcome::Responded)
+            && attempt.outcome == Some(Outcome::Completed)
         {
             break;
         }
@@ -1162,7 +1119,7 @@ pub fn execute_graph(
             run.steps[index].status = Status::WaitingHuman;
             run.status = Status::WaitingHuman;
             run.pending_actions = if step.transitions.is_empty() {
-                vec![Outcome::Approved, Outcome::Rejected, Outcome::Responded]
+                vec![Outcome::Approved, Outcome::Completed, Outcome::Failed]
             } else {
                 step.transitions.iter().map(|t| t.outcome.clone()).collect()
             };
@@ -1401,17 +1358,6 @@ pub fn execute_graph(
             Ok((outcome, output, structured_handoff)) => {
                 run.steps[index].structured_handoff = structured_handoff;
                 run.steps[index].status = Status::Succeeded;
-                let (outcome, output) = match gate_approved_outcome(&run, step, outcome, output) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        run.steps[index].status = Status::Failed;
-                        run.steps[index].error = Some(error.clone());
-                        run.status = Status::Failed;
-                        finish_step_attempt(&mut run.steps[index], step_clock);
-                        publish(repository, &mut run, Some(error))?;
-                        continue;
-                    }
-                };
                 run.handoff = Some(output.clone());
                 run.steps[index].output = Some(output.clone());
                 run.steps[index].outcome = Some(outcome.clone());
@@ -1424,7 +1370,7 @@ pub fn execute_graph(
                     && unresolved_count.is_multiple_of(LOOP_THRESHOLD)
                 {
                     run.status = Status::WaitingHuman;
-                    run.pending_actions = vec![Outcome::Responded];
+                    run.pending_actions = vec![Outcome::Completed];
                     loop_message = Some(format!(
                         "Possible unproductive loop: step {} reported the same unresolved outcome and summary {unresolved_count} times (threshold {LOOP_THRESHOLD}). Review the attempts and worktree, then respond to continue or cancel.",
                         step.id
@@ -1669,7 +1615,7 @@ mod tests {
         })).unwrap();
         let mut review = pending(&pipeline.steps[0]);
         review.status = Status::Succeeded;
-        review.outcome = Some(Outcome::ReviseBuild);
+        review.outcome = Some(Outcome::Revise);
         review.output = Some("Fix the missing test".into());
         for attempt in 1..=3 {
             review.attempt = attempt;
@@ -1705,7 +1651,7 @@ mod tests {
         blocked.output = Some("Which backends?".into());
         let mut response = pending(&human);
         response.attempt = 2;
-        response.outcome = Some(Outcome::Responded);
+        response.outcome = Some(Outcome::Completed);
         response.output = Some("All three".into());
         let mut current = pending(&pipeline.steps[0]);
         current.attempt = 3;
@@ -1723,7 +1669,7 @@ mod tests {
         run.steps[1].step_id = "another-step".into();
         assert!(!repeated_blocker(&run, &pipeline, 2, "Which backends?"));
         run.steps[1].step_id = pipeline.steps[0].id.clone();
-        run.steps[0].outcome = Some(Outcome::Rejected);
+        run.steps[0].outcome = Some(Outcome::Failed);
         assert!(!repeated_blocker(&run, &pipeline, 2, "Which backends?"));
     }
 
@@ -1746,7 +1692,7 @@ mod tests {
             decision.attempt = attempt;
             decision.status = Status::Succeeded;
             decision.output = Some(response.into());
-            decision.outcome = Some(Outcome::Responded);
+            decision.outcome = Some(Outcome::Completed);
             run.steps.push(decision);
         }
         let mut agent = pending(&pipeline.steps[0]);
@@ -1768,73 +1714,6 @@ mod tests {
         );
         assert!(!input.contains("unverified agent summary"));
         assert_eq!(human_decisions(&recovered, pipeline).len(), 2);
-    }
-
-    #[test]
-    fn approval_is_routed_back_while_carried_findings_remain_open() {
-        let mut config: ProjectConfig =
-            serde_json::from_str(include_str!("../../tests/fixture_config.json")).unwrap();
-        let pipeline = &mut config.pipelines[0];
-        let review = &mut pipeline.steps[1];
-        review.transitions = vec![
-            crate::domain::project::Transition {
-                outcome: Outcome::Approved,
-                to: None,
-            },
-            crate::domain::project::Transition {
-                outcome: Outcome::ReviseBuild,
-                to: Some("write".into()),
-            },
-        ];
-        let mut run: PipelineRun = serde_json::from_value(serde_json::json!({
-            "id":"r", "pipelineId":pipeline.id, "task":"task", "startedAt":"now",
-            "status":"running", "currentStep":"review", "steps":[
-                {"stepId":"write","agentId":"writer","status":"succeeded","attempt":1,
-                 "structuredHandoff":{"version":1,"summary":"Build","findings":[
-                    {"id":"F-1","status":"open","description":"Add regression test"}
-                 ]}},
-                {"stepId":"review","agentId":"reviewer","status":"succeeded","attempt":2,
-                 "output":"Looks good despite prior finding"}
-            ]
-        }))
-        .unwrap();
-
-        let (outcome, output) =
-            gate_approved_outcome(&run, review, Outcome::Approved, "Looks good".into()).unwrap();
-        assert_eq!(outcome, Outcome::ReviseBuild);
-        assert!(output.contains("F-1"));
-        let mut without_rework = review.clone();
-        without_rework
-            .transitions
-            .retain(|transition| transition.outcome != Outcome::ReviseBuild);
-        assert!(
-            gate_approved_outcome(
-                &run,
-                &without_rework,
-                Outcome::Approved,
-                "Looks good".into(),
-            )
-            .unwrap_err()
-            .contains("no revise_build transition")
-        );
-
-        run.steps[1].structured_handoff = Some(
-            serde_json::from_value(serde_json::json!({
-                "version":1,"summary":"Verified","findings":[
-                    {"id":"F-1","status":"resolved","description":"Added regression test"}
-                ]
-            }))
-            .unwrap(),
-        );
-        let (outcome, output) = gate_approved_outcome(
-            &run,
-            review,
-            Outcome::Approved,
-            "Approved with evidence".into(),
-        )
-        .unwrap();
-        assert_eq!(outcome, Outcome::Approved);
-        assert_eq!(output, "Approved with evidence");
     }
 
     #[test]

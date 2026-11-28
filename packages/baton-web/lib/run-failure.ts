@@ -33,7 +33,7 @@ export function runFailure(
 	if (
 		latest?.selectedTransition &&
 		latest.selectedTransition.to == null &&
-		["blocked", "failed", "rejected"].includes(latest.outcome ?? "")
+		["blocked", "failed"].includes(latest.outcome ?? "")
 	) {
 		return {
 			title: `Run ended: ${latest.outcome}`,

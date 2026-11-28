@@ -33,7 +33,7 @@ steps:
 
 3. Wait until the pipeline reaches its human decision. Note the run ID and leave the decision pending. Exit Pi.
 4. Start Pi again with `mise run dev-pi` and enter `/baton resume RUN_ID`, replacing `RUN_ID` with the recorded ID.
-5. Choose the `responded` decision and enter only `WEITER` as the response. Do not repeat the code.
+5. Choose the `completed` response action and enter only `WEITER` as the response. Do not repeat the code.
 6. Check the final agent step's answer: it should be `BLAUER-FALKE-731`.
 
 The human response is the new handoff, and the final step has `includeTask: false`. The code is therefore not supplied again in the new step input; it must come from the agent's resumed conversation. If the run fails or returns a different answer, record the run ID and error or final answer for investigation. Do not include credentials or other secrets in task text or reports.

@@ -32,17 +32,15 @@ steps:
   agentId: factory-reviewer
   includeTask: true
   prompt: |
-    Independently review the changes against the task and prior handoff. Approve
-    only when appropriate; otherwise provide actionable findings for the builder
-    or planner, or explain the blocker. Inspect the diff without writing project
+    Independently review the changes against the task and prior handoff. Report
+    completed when ready; otherwise use revise for actionable builder findings
+    or blocked for an external blocker. Inspect the diff without writing project
     files; do not attempt to verify TDD chronology.
   transitions:
-  - outcome: approved
+  - outcome: completed
     to: approval
-  - outcome: revise_build
+  - outcome: revise
     to: build
-  - outcome: revise_plan
-    to: plan
   - outcome: blocked
     to: help
   type: agent
@@ -51,9 +49,9 @@ steps:
   transitions:
   - outcome: approved
     to: commit
-  - outcome: rejected
+  - outcome: failed
     to: null
-  - outcome: responded
+  - outcome: completed
     to: build
   type: human
 - id: commit
@@ -72,8 +70,8 @@ steps:
 - id: help
   name: Resolve blocker
   transitions:
-  - outcome: responded
+  - outcome: completed
     to: plan
-  - outcome: rejected
+  - outcome: failed
     to: null
   type: human

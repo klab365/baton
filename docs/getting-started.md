@@ -44,21 +44,21 @@ The builder discovers project checks and reports the commands and results. This 
 
 In **Pipelines → Create pipeline**, add the steps in this order, then configure their transitions. The first step is the entry point; `End` below means a transition with no destination.
 
-| Step ID    | Agent or human      | Transitions                                                                                   |
-| ---------- | ------------------- | --------------------------------------------------------------------------------------------- |
-| `plan`     | `factory-planner`   | None: continues sequentially to `build`                                                       |
-| `build`    | `factory-builder`   | `completed` → `review`; `blocked` → `help`                                                    |
-| `review`   | `factory-reviewer`  | `approved` → `approval`; `revise_build` → `build`; `revise_plan` → `plan`; `blocked` → `help` |
-| `approval` | Human               | `approved` → `commit`; `rejected` or `responded` → `build`                                    |
-| `commit`   | `factory-committer` | `completed` → End; `blocked` → `help`                                                         |
-| `help`     | Human               | `responded` or `approved` → `plan`; `rejected` → End                                          |
+| Step ID    | Agent or human      | Transitions |
+| ---------- | ------------------- | ----------- |
+| `plan`     | `factory-planner`   | `completed` → `build`; `blocked` → `help` |
+| `build`    | `factory-builder`   | `completed` → `review`; unfinished work stays in its Ralph loop |
+| `review`   | `factory-reviewer`  | `completed` → `approval`; `revise` → `build`; `blocked` → `help` |
+| `approval` | Human               | `approved` → `commit`; `completed` → `build`; `failed` → End |
+| `commit`   | `factory-committer` | `completed` → End; `blocked` → `help` |
+| `help`     | Human               | `completed` → `plan`; `failed` → End |
 
 Compare your configuration with the `software-factory` pipeline in the [example](../examples/demo/.baton/pipelines/software-factory.yml). Agent steps with transitions must call `report_outcome`; the example prompts instruct them to do so. A blocked planner reports its uncertainty in its handoff and routes to human help.
 
-**Review loops have no automatic cost limit.** The global attempt limit bounds visits, and repeated identical unresolved findings can pause the run for human input; neither mechanism detects every unproductive loop. Monitor the run and cancel it if needed. Human approval does not merge or push the branch. A rejected final human transition ends the run as failed. See [workflow transitions](workflow-transitions.md) and the [user guide](user-guide.md).
+**Review loops have no automatic cost limit.** The global attempt limit bounds visits, and repeated identical unresolved findings can pause the run for human input; neither mechanism detects every unproductive loop. Monitor the run and cancel it if needed. Human approval does not merge or push the branch. A final human `failed` transition ends the run as failed. See [workflow transitions](workflow-transitions.md) and the [user guide](user-guide.md).
 
 ## 5. Run a task
 
-In **Tasks**, create a task with a clear description and acceptance criteria, select the pipeline, save it and start a run. Inspect step outputs and test results under **Runs**. When the run waits for a human, review the changes and approve, reject with feedback, or respond as appropriate. The commit agent runs only after approval.
+In **Tasks**, create a task with a clear description and acceptance criteria, select the pipeline, save it and start a run. Inspect step outputs and test results under **Runs**. When the run waits for a human, review the changes and approve, reject, or send a response as appropriate. The commit agent runs only after approval.
 
 Each task has its own persistent Git worktree. A worktree is **not a sandbox**: shell commands can affect resources outside it. Use a container, VM or dedicated OS user for stronger isolation. Task completion or deletion removes its worktree and discards any uncommitted changes; review and preserve anything needed first. See [tasks](tasks.md).

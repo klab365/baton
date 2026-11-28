@@ -25,17 +25,13 @@ steps:
   prompt: |
     Implement as much of the complete plan as possible in this invocation;
     batch related code, tests, and documentation. Report completed only when
-    all acceptance criteria are verified. Report revise_build only after a
-    meaningful batch when another attempt is genuinely needed, with concrete
-    progress and the next substantial batch. If work remains, keep iterating and
+    all acceptance criteria are verified. If work remains, keep iterating and
     make a meaningful next change. Do not stop after a partial result or report
     a blocker merely because the next step is unclear. Do not reopen linked
     issues or publish changes.
   transitions:
   - outcome: completed
     to: verify
-  - outcome: revise_build
-    to: build
   type: agent
 
 - id: verify
@@ -57,9 +53,9 @@ steps:
     Review the implementation against the task and report actionable findings.
     Do not modify files.
   transitions:
-  - outcome: approved
+  - outcome: completed
     to: commit
-  - outcome: revise_build
+  - outcome: revise
     to: build
   - outcome: blocked
     to: review-help
@@ -82,26 +78,26 @@ steps:
 - id: plan-help
   name: Clarify planning blocker
   transitions:
-  - outcome: responded
+  - outcome: completed
     to: plan
-  - outcome: rejected
+  - outcome: failed
     to: null
   type: human
 
 - id: review-help
   name: Resolve review blocker
   transitions:
-  - outcome: responded
+  - outcome: completed
     to: review
-  - outcome: rejected
+  - outcome: failed
     to: null
   type: human
 
 - id: commit-help
   name: Resolve commit blocker
   transitions:
-  - outcome: responded
+  - outcome: completed
     to: commit
-  - outcome: rejected
+  - outcome: failed
     to: null
   type: human

@@ -369,7 +369,7 @@ pub fn validate_workspace(run: &PipelineRun, workspace: &std::path::Path) -> Res
 fn outcomes(step: &PipelineStep) -> Vec<Outcome> {
     if step.transitions.is_empty() {
         if step.is_human() {
-            vec![Outcome::Approved, Outcome::Rejected, Outcome::Responded]
+            vec![Outcome::Approved, Outcome::Completed, Outcome::Failed]
         } else {
             vec![Outcome::Completed]
         }
@@ -948,11 +948,7 @@ async fn submit_work_handler(
             && repeated_blocker(&run, pipeline, index, &result.summary);
         let session = run.session.as_ref().ok_or("Missing session")?;
         let mut checks = vec![];
-        if matches!(
-            result.outcome,
-            Outcome::Completed | Outcome::Approved | Outcome::Responded
-        ) || routed.status == Status::Succeeded
-        {
+        if result.outcome == Outcome::Completed || routed.status == Status::Succeeded {
             for check in session
                 .checks
                 .iter()
@@ -1163,8 +1159,8 @@ mod tests {
             "status":"running", "currentStep":"review",
             "steps":[{"stepId":"review","agentId":"reviewer","status":"running","attempt":1}],
             "configSnapshot":{"schemaVersion":7,"agents":[{"id":"reviewer","systemPrompt":"prompt","credentialId":"credential","skillIds":[]}],"pipelines":[{"id":"p","steps":[
-                {"id":"review","name":"Review","type":"agent","agentId":"reviewer","transitions":[{"outcome":"approved","to":"build"}]},
-                {"id":"build","name":"Build","type":"human"}
+                {"id":"review","name":"Review","type":"agent","agentId":"reviewer","transitions":[{"outcome":"revise","to":"build"}]},
+                {"id":"build","name":"Build","type":"human","transitions":[{"outcome":"completed","to":null},{"outcome":"approved","to":null},{"outcome":"failed","to":null}]}
             ]}]},
             "session":{"workspace":"/tmp/work","revision":0,"maxAttempts":10,"checks":[],"submissions":[]}
         })).unwrap();
@@ -1182,7 +1178,7 @@ mod tests {
         complete(
             &mut run,
             0,
-            Outcome::Approved,
+            Outcome::Revise,
             "One issue found".into(),
             Some(handoff.clone()),
         )
@@ -1216,7 +1212,7 @@ mod tests {
             "status":"waitingHuman", "currentStep":"help", "handoff":"prior blocker diagnosis",
             "steps":[{"stepId":"help","agentId":"","status":"waitingHuman","attempt":1}],
             "configSnapshot":{"schemaVersion":7,"agents":[],"pipelines":[{"id":"p","steps":[
-                {"id":"help","name":"Help","type":"human","transitions":[{"outcome":"responded","to":"build"}]},
+                {"id":"help","name":"Help","type":"human","transitions":[{"outcome":"completed","to":"build"}]},
                 {"id":"build","name":"Build","type":"human"}
             ]}]},
             "session":{"workspace":"/tmp/work","revision":0,"maxAttempts":10,"checks":[],"submissions":[]}
@@ -1224,7 +1220,7 @@ mod tests {
         complete(
             &mut run,
             0,
-            Outcome::Responded,
+            Outcome::Completed,
             "use approved mirror".into(),
             None,
         )

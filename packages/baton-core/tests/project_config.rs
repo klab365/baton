@@ -5,9 +5,9 @@ fn example() -> serde_json::Value {
         "schemaVersion": 7,
         "agents":[{"id":"writer", "systemPrompt":"Write clearly", "provider":"rig", "model":"openai/gpt-4.1", "credentialId":null, "rules":[], "skillIds":["style"]}],
         "pipelines":[{"id":"draft", "name":"Draft", "steps":[
-            {"id":"plan", "name":"Plan", "type":"agent", "agentId":"writer"},
-            {"id":"build", "name":"Build", "type":"agent", "agentId":"writer"},
-            {"id":"review", "name":"Review", "type":"agent", "agentId":"writer"}
+            {"id":"plan", "name":"Plan", "type":"agent", "agentId":"writer", "transitions":[{"outcome":"completed", "to":"build"}]},
+            {"id":"build", "name":"Build", "type":"agent", "agentId":"writer", "transitions":[{"outcome":"completed", "to":"review"}]},
+            {"id":"review", "name":"Review", "type":"agent", "agentId":"writer", "transitions":[{"outcome":"completed", "to":null}]}
         ]}]
     })
 }
@@ -91,8 +91,12 @@ fn demo_factory_pipeline_requires_human_approval_before_commit() {
         .find(|step| step.id == "review")
         .unwrap();
     assert!(review.transitions.iter().any(|transition| {
-        transition.outcome == baton_core::domain::project::Outcome::Approved
+        transition.outcome == baton_core::domain::project::Outcome::Completed
             && transition.to.as_deref() == Some("approval")
+    }));
+    assert!(review.transitions.iter().any(|transition| {
+        transition.outcome == baton_core::domain::project::Outcome::Revise
+            && transition.to.as_deref() == Some("build")
     }));
 }
 
@@ -144,6 +148,22 @@ fn legacy_system_prompt_and_optional_step_prompt_are_compatible() {
 }
 
 #[test]
+fn outcomes_are_restricted_by_step_type() {
+    let mut value = example();
+    value["pipelines"][0]["steps"][0]["transitions"] =
+        serde_json::json!([{"outcome":"revise", "to":"plan"}]);
+    assert!(parse_config(&value.to_string()).is_ok());
+
+    value["pipelines"][0]["steps"][0]["transitions"] =
+        serde_json::json!([{"outcome":"approved", "to":null}]);
+    assert!(
+        parse_config(&value.to_string())
+            .unwrap_err()
+            .contains("outcome is not valid for this step type")
+    );
+}
+
+#[test]
 fn actionable_validation_failures() {
     for (pointer, replacement, message) in [
         (
@@ -155,6 +175,11 @@ fn actionable_validation_failures() {
             "/pipelines/0/steps/0/name",
             serde_json::json!(" "),
             "name must not be empty",
+        ),
+        (
+            "/pipelines/0/steps/0/transitions",
+            serde_json::json!([]),
+            "at least one transition is required",
         ),
         (
             "/agents/0/model",

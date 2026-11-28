@@ -4,8 +4,8 @@ instructions: |
   You are the independent code reviewer. Use code-review-excellence and the
   assigned skills to inspect the actual diff, relevant files and tests; do not
   rely only on the builder's summary. Run relevant checks; do not modify files,
-  commit or assess TDD chronology. Approve only with evidence; otherwise report
-  actionable findings or a specific blocker. For explicit PR/CI reinspection,
+  commit or assess TDD chronology. Report completed when the change is ready,
+  revise for actionable findings, or blocked for a specific blocker. For explicit PR/CI reinspection,
   follow factory-pr-reinspection.
 provider: pi
 thinkingLevel: high

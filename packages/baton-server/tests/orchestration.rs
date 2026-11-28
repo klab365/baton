@@ -3,7 +3,7 @@ use baton_adapters::runtime::FakeRuntime;
 use baton_core::{
     domain::{
         pipeline::*,
-        project::{Agent, Outcome, parse_config},
+        project::{Agent, Outcome, Transition, parse_config},
         runtime::RuntimeModel,
         work::CheckResult,
     },
@@ -65,16 +65,22 @@ impl Drop for Fixture {
     }
 }
 fn config() -> baton_core::domain::project::ProjectConfig {
-    // Keep legacy sequential orchestration assertions independent from the
-    // interactive demo's intentionally conditional workflow.
+    // Keep orchestration assertions on an explicitly routed two-step graph.
     let mut config =
         parse_config(include_str!("../../baton-core/tests/fixture_config.json")).unwrap();
     let pipeline = &mut config.pipelines[0];
     pipeline
         .steps
         .retain(|step| step.id == "write" || step.id == "review");
+    pipeline.steps[0].transitions = vec![Transition {
+        outcome: Outcome::Completed,
+        to: Some("review".into()),
+    }];
+    pipeline.steps[1].transitions = vec![Transition {
+        outcome: Outcome::Completed,
+        to: None,
+    }];
     for step in &mut pipeline.steps {
-        step.transitions.clear();
         if let baton_core::domain::project::PipelineStepKind::Agent { include_task, .. } =
             &mut step.kind
         {
@@ -640,7 +646,7 @@ fn human_feedback_reaches_builder_after_planner_and_repository_reload() {
         max_attempts: None,
         kind: baton_core::domain::project::PipelineStepKind::Human,
         transitions: vec![Transition {
-            outcome: Outcome::Responded,
+            outcome: Outcome::Completed,
             to: Some("write".into()),
         }],
     });
@@ -771,7 +777,7 @@ fn human_feedback_reaches_builder_after_planner_and_repository_reload() {
     };
     let run = resume_human(
         "feedback",
-        Outcome::Responded,
+        Outcome::Completed,
         "Tokio, WASM and Embassy",
         &mut runtime,
         &fixture.repo(),
