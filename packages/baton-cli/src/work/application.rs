@@ -85,6 +85,18 @@ impl From<baton_core::domain::pipeline::PipelineRun> for WorkProgress {
     }
 }
 
+fn mark_usage_incomplete(
+    mut usage: baton_core::domain::pipeline::ModelUsage,
+) -> baton_core::domain::pipeline::ModelUsage {
+    usage.input_tokens = None;
+    usage.output_tokens = None;
+    usage.cache_read_tokens = None;
+    usage.cache_write_tokens = None;
+    usage.estimated_cost = None;
+    usage.coverage = Some("partial".into());
+    usage
+}
+
 enum StepFailure {
     Runtime(String),
     InvalidOutcome {
@@ -327,7 +339,7 @@ impl WorkApplication {
                                 "Shell handoff exceeds 16384 bytes".into(),
                             ));
                         }
-                        return Ok((outcome, summary, None, vec![]));
+                        return Ok((outcome, summary, None, vec![], None));
                     }
                     let agent = agent.ok_or("Current step has no configured agent")?;
                     if history_unavailable {
@@ -335,7 +347,10 @@ impl WorkApplication {
                             "Runtime does not support resuming this agent's session".into(),
                         ));
                     }
-                    let mut observer = |mut entry: baton_core::domain::pipeline::RunTraceEntry| {
+                    let usage = std::cell::RefCell::new(None);
+                    let live_iteration_usage = std::cell::RefCell::new(None);
+                    let mut usage_incomplete = false;
+                    let mut observer = |observation| {
                         let _lease =
                             baton_core::features::pipeline_engine::acquire_action_lease_retry(
                                 &observation_repository,
@@ -352,17 +367,34 @@ impl WorkApplication {
                         {
                             return Err("Work attempt changed while recording activity".into());
                         }
-                        entry.attempt = Some(attempt);
-                        let occurred_at = entry.occurred_at.clone();
-                        baton_core::features::pipeline_engine::append_bounded_trace(
-                            &mut run,
-                            [entry],
-                        );
+                        let (occurred_at, message) = match observation {
+                            baton_core::ports::runtime::RuntimeObservation::Trace(mut entry) => {
+                                entry.attempt = Some(attempt);
+                                let occurred_at = entry.occurred_at.clone();
+                                baton_core::features::pipeline_engine::append_bounded_trace(
+                                    &mut run,
+                                    [entry],
+                                );
+                                (occurred_at, "Observed runtime activity".to_owned())
+                            }
+                            baton_core::ports::runtime::RuntimeObservation::Usage(snapshot) => {
+                                *live_iteration_usage.borrow_mut() = Some(*snapshot);
+                                let observed = match (usage.borrow().clone(), live_iteration_usage.borrow().clone()) {
+                                    (Some(previous), Some(next)) => baton_core::domain::pipeline::merge_model_usage(previous, next),
+                                    (_, Some(next)) => next,
+                                    (Some(previous), None) => previous,
+                                    (None, None) => return Err("Missing model usage snapshot".into()),
+                                };
+                                let step = run.steps.last_mut().ok_or("Missing running work attempt")?;
+                                step.usage = Some(observed);
+                                (baton_core::features::pipeline_engine::utc_now(), "Observed model usage".to_owned())
+                            }
+                        };
                         let event = baton_core::domain::pipeline::RunEvent {
                             run_id: run.id.clone(),
                             status: run.status.clone(),
                             occurred_at,
-                            message: Some("Observed runtime activity".into()),
+                            message: Some(message),
                         };
                         let published = append_observation_event(&mut run.events, event);
                         observation_repository.save(&run)?;
@@ -382,13 +414,15 @@ impl WorkApplication {
                             return Err(StepFailure::Runtime(format!("Agent did not complete within {} iterations", loop_iterations)));
                         }
                         loop_iterations += 1;
-                        observer(baton_core::domain::pipeline::RunTraceEntry {
-                            attempt: Some(attempt),
-                            occurred_at: baton_core::features::pipeline_engine::utc_now(),
-                            kind: "ralphIteration".into(),
-                            content: format!("Ralph loop {loop_iterations}/{}", execution_step.max_attempts.unwrap_or(100)),
-                        })?;
-                        let output = runtime.execute_pipeline_step_observed(
+                        observer(baton_core::ports::runtime::RuntimeObservation::Trace(
+                            baton_core::domain::pipeline::RunTraceEntry {
+                                attempt: Some(attempt),
+                                occurred_at: baton_core::features::pipeline_engine::utc_now(),
+                                kind: "ralphIteration".into(),
+                                content: format!("Ralph loop {loop_iterations}/{}", execution_step.max_attempts.unwrap_or(100)),
+                            },
+                        ))?;
+                        let output = runtime.execute_pipeline_step_observing(
                             &workspace,
                             &agent,
                             &runtime_input,
@@ -396,6 +430,17 @@ impl WorkApplication {
                             &cancelled,
                             &mut observer,
                         )?;
+                        match runtime.take_usage() {
+                            Some(next) => {
+                                let previous = usage.borrow_mut().take();
+                                *usage.borrow_mut() = Some(match previous {
+                                    Some(previous) => baton_core::domain::pipeline::merge_model_usage(previous, next),
+                                    None => next,
+                                });
+                                live_iteration_usage.borrow_mut().take();
+                            }
+                            None => usage_incomplete = true,
+                        }
                         trace.extend(runtime.take_trace());
                         let decision = runtime.take_decision();
                         if decision.as_ref().is_some_and(|decision| !decision.loop_complete) {
@@ -409,7 +454,14 @@ impl WorkApplication {
                             decision,
                         ) {
                             Ok((outcome, summary, structured_handoff)) => {
-                                break Ok((outcome, summary, structured_handoff, trace));
+                                let usage = usage.borrow().clone().map(|usage| {
+                                    if usage_incomplete {
+                                        mark_usage_incomplete(usage)
+                                    } else {
+                                        usage
+                                    }
+                                });
+                                break Ok((outcome, summary, structured_handoff, trace, usage));
                             }
                             Err(error) if report_retries < 2 => {
                                 report_retries += 1;
@@ -441,7 +493,7 @@ impl WorkApplication {
                     return serde_json::to_value(WorkProgress::from(current))
                         .map_err(|e| e.to_string());
                 }
-                let (outcome, summary, structured_handoff, trace) = match execution
+                let (outcome, summary, structured_handoff, trace, usage) = match execution
                     .and_then(|result| result)
                 {
                     Ok(result) => result,
@@ -520,6 +572,7 @@ impl WorkApplication {
                                 outcome,
                                 summary,
                                 structured_handoff,
+                                usage: usage.map(Box::new),
                             },
                             input: Some(recorded_input),
                             trace,
@@ -579,8 +632,59 @@ impl WorkApplication {
 
 #[cfg(test)]
 mod tests {
-    use super::append_observation_event;
-    use baton_core::domain::pipeline::{RunEvent, Status};
+    use super::{append_observation_event, mark_usage_incomplete};
+    use baton_core::domain::pipeline::{ModelUsage, RunEvent, Status};
+
+    fn usage(input: u64, cost: &str) -> ModelUsage {
+        serde_json::from_value(serde_json::json!({
+            "inputTokens": input,
+            "outputTokens": 2,
+            "cacheReadTokens": 0,
+            "cacheWriteTokens": 0,
+            "estimatedCost": cost,
+            "priceSource": "models.dev",
+            "priceCheckedAt": "now",
+            "currency": "USD",
+            "priceUnit": "perMillionTokens",
+            "coverage": "complete",
+            "priceSnapshot": {"input": 1, "output": 2},
+            "inputPrice": "1",
+            "outputPrice": "2",
+            "cacheReadPrice": "0",
+            "cacheWritePrice": "0"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn accumulates_usage_and_estimated_cost_across_agent_iterations() {
+        let combined =
+            baton_core::domain::pipeline::merge_model_usage(usage(12, "0.03"), usage(8, "0.02"));
+        assert_eq!(combined.input_tokens, Some(20));
+        assert_eq!(combined.output_tokens, Some(4));
+        assert_eq!(combined.estimated_cost.as_deref(), Some("0.05"));
+        assert_eq!(combined.coverage.as_deref(), Some("complete"));
+    }
+
+    #[test]
+    fn keeps_usage_partial_when_an_iteration_has_no_reported_usage() {
+        let combined = mark_usage_incomplete(usage(12, "0.03"));
+        assert_eq!(combined.input_tokens, None);
+        assert_eq!(combined.estimated_cost, None);
+        assert_eq!(combined.coverage.as_deref(), Some("partial"));
+    }
+
+    #[test]
+    fn does_not_add_costs_from_different_price_snapshots() {
+        let mut later = usage(8, "0.02");
+        later.input_price = Some("1.5".into());
+        later.price_snapshot = Some(serde_json::json!({"input": 1.5, "output": 2}));
+        let combined = baton_core::domain::pipeline::merge_model_usage(usage(12, "0.03"), later);
+        assert_eq!(combined.input_tokens, Some(20));
+        assert_eq!(combined.estimated_cost, None);
+        assert_eq!(combined.coverage.as_deref(), Some("partial"));
+        assert_eq!(combined.price_snapshot, None);
+    }
 
     #[test]
     fn observation_overflow_marks_only_observation_and_preserves_event_count() {

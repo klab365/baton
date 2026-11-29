@@ -50,6 +50,8 @@ pub struct WorkSubmission {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_handoff: Option<crate::domain::pipeline::StructuredHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Box<crate::domain::pipeline::ModelUsage>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,0 +1,47 @@
+---
+id: software-factory-simple
+steps:
+- id: build
+  name: Implement and verify
+  agentId: factory-builder
+  includeTask: false
+  prompt: |
+    Implement as much of the complete plan as possible in this invocation;
+    batch related code, tests, and documentation. Report completed only when
+    all acceptance criteria are verified. Report revise_build only after a
+    meaningful batch when another attempt is genuinely needed, with concrete
+    progress and the next substantial batch. If work remains, keep iterating and
+    make a meaningful next change. Do not stop after a partial result or report
+    a blocker merely because the next step is unclear. Do not reopen linked
+    issues or publish changes.
+  transitions:
+  - outcome: completed
+    to: verify
+  - outcome: revise_build
+    to: build
+  type: agent
+
+- id: verify
+  name: Automated verification
+  type: shell
+  command: mise run check-format && mise run lint && mise run check && mise run test-extensions && mise run test && mise run build
+  timeoutSeconds: 7200
+  transitions:
+  - outcome: completed
+    to: review
+  - outcome: failed
+    to: build
+
+- id: review
+  name: Independent review
+  agentId: factory-reviewer
+  includeTask: true
+  prompt: |
+    Review the implementation against the task and report actionable findings.
+    Do not modify files.
+  transitions:
+  - outcome: approved
+    to: null
+  - outcome: revise_build
+    to: build
+  type: agent
