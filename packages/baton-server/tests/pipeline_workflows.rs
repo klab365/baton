@@ -409,7 +409,10 @@ fn agent_gets_a_bounded_repair_request_when_structured_handoff_is_missing() {
     assert_eq!(run.status, Status::WaitingHuman);
     assert_eq!(runtime.inputs.len(), 4);
     assert!(runtime.inputs[2].contains("Baton rejected your previous report"));
-    assert!(runtime.inputs[2].contains("do not repeat or modify it"));
+    assert!(
+        runtime.inputs[2]
+            .contains("Preserve completed work and continue unfinished work if needed")
+    );
     let build = run
         .steps
         .iter()

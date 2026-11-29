@@ -1,10 +1,13 @@
-use baton_core::{domain::project::Outcome, ports::runtime::AgentDecision};
+use baton_core::{
+    domain::project::Outcome,
+    ports::runtime::{AgentDecision, outcome_name, report_outcome_description},
+};
 use rig::tool::{Tool, ToolContext, ToolExecutionError};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema, Serialize)]
 pub(crate) struct ReportOutcomeArgs {
     loop_complete: bool,
     outcome: String,
@@ -20,26 +23,32 @@ pub(crate) struct ReportOutcomeArgs {
     structured_handoff: Option<serde_json::Value>,
 }
 
-pub(crate) fn outcome_name(outcome: &Outcome) -> String {
-    serde_json::to_value(outcome)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
 #[derive(Clone)]
 pub(crate) struct ReportOutcome {
     allowed: Vec<Outcome>,
     decision: Arc<Mutex<Option<AgentDecision>>>,
+    report_error: Arc<Mutex<Option<String>>>,
+    submitted: Arc<Mutex<bool>>,
 }
 impl ReportOutcome {
+    #[cfg(test)]
     pub(crate) fn new(allowed: Vec<Outcome>, decision: Arc<Mutex<Option<AgentDecision>>>) -> Self {
+        Self::with_report_error(allowed, decision, Arc::new(Mutex::new(None)))
+    }
+
+    pub(crate) fn with_report_error(
+        allowed: Vec<Outcome>,
+        decision: Arc<Mutex<Option<AgentDecision>>>,
+        report_error: Arc<Mutex<Option<String>>>,
+    ) -> Self {
         Self {
             allowed: allowed
                 .into_iter()
                 .filter(|outcome| *outcome != Outcome::Progress)
                 .collect(),
             decision,
+            report_error,
+            submitted: Arc::new(Mutex::new(false)),
         }
     }
 }
@@ -51,18 +60,7 @@ impl Tool for ReportOutcome {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        let allowed = if self.allowed.is_empty() {
-            "completed".to_owned()
-        } else {
-            self.allowed
-                .iter()
-                .map(outcome_name)
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        format!(
-            "Use this control tool to report each agent turn. Set loop_complete=false to continue the same step and true only when finished. Allowed outcomes: {allowed}. For blocked outcomes, include a blocker_reason; human_action is optional. Include the complete handoff in summary and provide a version-1 structured_handoff: {{version: 1, summary: nonblank string, findings?: [{{id: stable unique string, status: open|resolved|accepted, description: nonblank string}}], verification?: [{{description: nonblank string, result: nonblank string}}], nextAction?: nonblank string}}. Example: {{\"version\":1,\"summary\":\"Ready\",\"findings\":[{{\"id\":\"F-1\",\"status\":\"open\",\"description\":\"Add coverage\"}}]}}. Maximum 128 findings and 16384 JSON bytes. Agent verification is an assertion, not independent verification."
-        )
+        report_outcome_description(&self.allowed)
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -87,66 +85,38 @@ impl Tool for ReportOutcome {
         _context: &mut ToolContext,
         args: ReportOutcomeArgs,
     ) -> Result<String, ToolExecutionError> {
-        let value = serde_json::Value::String(args.outcome);
-        let outcome: Outcome = serde_json::from_value(value)
+        let report = serde_json::to_value(args)
             .map_err(|error| ToolExecutionError::invalid_args(error.to_string()))?;
-        if !self.allowed.contains(&outcome)
-            && !(self.allowed.is_empty() && outcome == Outcome::Completed)
-        {
-            return Err(ToolExecutionError::invalid_args(
-                "Outcome is not configured for this pipeline step",
-            ));
-        }
-        let structured_handoff = args
-            .structured_handoff
-            .map(|value| {
-                baton_core::domain::pipeline::StructuredHandoff::parse(
-                    &serde_json::to_vec(&value)
-                        .map_err(|error| ToolExecutionError::invalid_args(error.to_string()))?,
-                )
-                .map_err(ToolExecutionError::invalid_args)
-            })
-            .transpose()?;
-        let mut summary = args.summary.trim().to_owned();
-        if summary.is_empty() {
-            return Err(ToolExecutionError::invalid_args(
-                "Summary must not be empty",
-            ));
-        }
-        if outcome == Outcome::Blocked {
-            let reason = args.blocker_reason.trim();
-            let action = args.human_action.trim();
-            if reason.is_empty() {
-                return Err(ToolExecutionError::invalid_args(
-                    "Blocked outcomes require a blocker reason",
-                ));
-            }
-            summary.push_str(&format!("\n\nBlocker: {reason}"));
-            if !action.is_empty() {
-                summary.push_str(&format!("\nHuman action needed: {action}"));
-            }
-        }
-        if summary.len() > baton_core::ports::runtime::MAX_HANDOFF_BYTES {
-            return Err(ToolExecutionError::invalid_args(
-                "Summary must contain 1 to 16384 bytes",
-            ));
-        }
-        let mut decision = self
-            .decision
+        let mut submitted = self
+            .submitted
             .lock()
             .map_err(|_| ToolExecutionError::other("Outcome state is unavailable"))?;
-        if decision.is_some() {
+        if *submitted {
             return Err(ToolExecutionError::invalid_args(
                 "An outcome has already been reported for this step",
             ));
         }
-        *decision = Some(AgentDecision {
-            loop_complete: args.loop_complete,
-            outcome,
-            summary,
-            structured_handoff,
-        });
-        Ok("Pipeline outcome recorded".into())
+        *submitted = true;
+        let result = AgentDecision::from_report(report, &self.allowed);
+        let mut decision = self
+            .decision
+            .lock()
+            .map_err(|_| ToolExecutionError::other("Outcome state is unavailable"))?;
+        let mut report_error = self
+            .report_error
+            .lock()
+            .map_err(|_| ToolExecutionError::other("Outcome state is unavailable"))?;
+        match result {
+            Ok(parsed) => {
+                *decision = Some(parsed);
+                *report_error = None;
+            }
+            Err(error) => {
+                *decision = None;
+                *report_error = Some(error);
+            }
+        }
+        Ok("Report submitted to Baton".into())
     }
 }
 
@@ -158,12 +128,41 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[tokio::test]
+    async fn invalid_report_preserves_core_validation_error() {
+        let decision = Arc::new(Mutex::new(None));
+        let report_error = Arc::new(Mutex::new(None));
+        let tool = ReportOutcome::with_report_error(
+            vec![Outcome::Completed],
+            decision.clone(),
+            report_error.clone(),
+        );
+        tool.call(
+            &mut ToolContext::default(),
+            super::ReportOutcomeArgs {
+                loop_complete: true,
+                outcome: "completed".into(),
+                summary: "Ready".into(),
+                blocker_reason: String::new(),
+                human_action: String::new(),
+                structured_handoff: Some(serde_json::json!({"version": 2, "summary": "Bad"})),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(decision.lock().unwrap().is_none());
+        assert_eq!(
+            report_error.lock().unwrap().as_deref(),
+            Some("Unsupported structured handoff version: 2")
+        );
+    }
+
+    #[tokio::test]
     async fn blocked_requires_reason_and_accepts_optional_human_action() {
         let decision = Arc::new(Mutex::new(None));
         let tool = ReportOutcome::new(vec![Outcome::Blocked], decision.clone());
         let schema = tool.parameters();
         let description = tool.description();
-        assert!(description.contains("status: open|resolved|accepted"));
+        assert!(description.contains("open/resolved/accepted status"));
         assert!(description.contains("verification is an assertion"));
         assert!(
             !schema["required"]
@@ -178,21 +177,23 @@ mod tests {
                 .contains(&serde_json::json!("human_action"))
         );
         let mut context = ToolContext::default();
-        assert!(
-            tool.call(
-                &mut context,
-                super::ReportOutcomeArgs {
-                    loop_complete: true,
-                    outcome: "blocked".into(),
-                    summary: "Cannot continue".into(),
-                    blocker_reason: "  ".into(),
-                    human_action: String::new(),
-                    structured_handoff: None,
-                }
-            )
-            .await
-            .is_err()
-        );
+        tool.call(
+            &mut context,
+            super::ReportOutcomeArgs {
+                loop_complete: true,
+                outcome: "blocked".into(),
+                summary: "Cannot continue".into(),
+                blocker_reason: "  ".into(),
+                human_action: String::new(),
+                structured_handoff: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(decision.lock().unwrap().is_none());
+
+        let decision = Arc::new(Mutex::new(None));
+        let tool = ReportOutcome::new(vec![Outcome::Blocked], decision.clone());
         tool.call(
             &mut context,
             super::ReportOutcomeArgs {
@@ -254,21 +255,19 @@ mod tests {
             tool.parameters()["properties"]["outcome"]["enum"],
             serde_json::json!(["completed"])
         );
-        assert!(
-            tool.call(
-                &mut ToolContext::default(),
-                super::ReportOutcomeArgs {
-                    loop_complete: true,
-                    outcome: "progress".into(),
-                    summary: "Partial work".into(),
-                    blocker_reason: String::new(),
-                    human_action: String::new(),
-                    structured_handoff: None,
-                },
-            )
-            .await
-            .is_err()
-        );
+        tool.call(
+            &mut ToolContext::default(),
+            super::ReportOutcomeArgs {
+                loop_complete: true,
+                outcome: "progress".into(),
+                summary: "Partial work".into(),
+                blocker_reason: String::new(),
+                human_action: String::new(),
+                structured_handoff: None,
+            },
+        )
+        .await
+        .unwrap();
         assert!(decision.lock().unwrap().is_none());
     }
 
@@ -350,25 +349,23 @@ mod tests {
             Some("Review")
         );
 
-        let tool = ReportOutcome::new(vec![Outcome::Approved], Arc::new(Mutex::new(None)));
         let invalid = serde_json::json!({ "version": 1, "summary": "Ready", "summery": "typo" });
-        assert!(
-            tool.call(
-                &mut ToolContext::default(),
-                super::ReportOutcomeArgs {
-                    loop_complete: true,
-                    outcome: "approved".into(),
-                    summary: "Ready".into(),
-                    blocker_reason: String::new(),
-                    human_action: String::new(),
-                    structured_handoff: Some(invalid),
-                },
-            )
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("unknown field")
-        );
+        let rejected = Arc::new(Mutex::new(None));
+        let tool = ReportOutcome::new(vec![Outcome::Approved], rejected.clone());
+        tool.call(
+            &mut ToolContext::default(),
+            super::ReportOutcomeArgs {
+                loop_complete: true,
+                outcome: "approved".into(),
+                summary: "Ready".into(),
+                blocker_reason: String::new(),
+                human_action: String::new(),
+                structured_handoff: Some(invalid),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(rejected.lock().unwrap().is_none());
     }
 
     #[tokio::test]
@@ -402,20 +399,21 @@ mod tests {
                 structured_handoff: None,
             })
         );
-        assert!(
-            tool.call(
-                &mut context,
-                super::ReportOutcomeArgs {
-                    loop_complete: true,
-                    outcome: "blocked".into(),
-                    summary: "Not configured".into(),
-                    blocker_reason: String::new(),
-                    human_action: String::new(),
-                    structured_handoff: None,
-                },
-            )
-            .await
-            .is_err()
-        );
+        let invalid = Arc::new(Mutex::new(None));
+        let tool = ReportOutcome::new(vec![Outcome::Approved], invalid.clone());
+        tool.call(
+            &mut context,
+            super::ReportOutcomeArgs {
+                loop_complete: true,
+                outcome: "blocked".into(),
+                summary: "Not configured".into(),
+                blocker_reason: String::new(),
+                human_action: String::new(),
+                structured_handoff: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(invalid.lock().unwrap().is_none());
     }
 }

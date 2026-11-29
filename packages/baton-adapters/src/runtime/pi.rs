@@ -4,7 +4,7 @@ use baton_core::{
         pipeline::RunTraceEntry,
         project::{Agent, Outcome},
     },
-    ports::runtime::AgentDecision,
+    ports::runtime::{AgentDecision, report_outcome_description},
 };
 use std::{
     io::{Read, Write},
@@ -50,19 +50,6 @@ fn spawn_with_retry<T>(
 mod retry_tests {
     use super::spawn_with_retry;
     use std::io::{Error, ErrorKind};
-
-    #[test]
-    fn pi_null_or_missing_structured_handoff_is_legacy_absence() {
-        use super::parse_structured_handoff;
-        assert_eq!(
-            parse_structured_handoff(&serde_json::json!({})).unwrap(),
-            None
-        );
-        assert_eq!(
-            parse_structured_handoff(&serde_json::json!({"structured_handoff":null})).unwrap(),
-            None
-        );
-    }
 
     #[test]
     fn retries_only_transient_spawn_failures() {
@@ -488,21 +475,6 @@ pub(super) fn execute(
     }
 }
 
-fn parse_structured_handoff(
-    result: &serde_json::Value,
-) -> Result<Option<baton_core::domain::pipeline::StructuredHandoff>, String> {
-    result
-        .get("structured_handoff")
-        .or_else(|| result.get("structuredHandoff"))
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            baton_core::domain::pipeline::StructuredHandoff::parse(
-                &serde_json::to_vec(value).map_err(|error| error.to_string())?,
-            )
-        })
-        .transpose()
-}
-
 struct PiExecution<'a> {
     cancelled: &'a dyn Fn() -> bool,
     observer: &'a mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
@@ -524,7 +496,6 @@ fn execute_once(
         session,
         existing,
     } = context;
-    let report_outcome_enabled = true;
     let supported = [
         "read",
         "list",
@@ -555,41 +526,39 @@ fn execute_once(
         command.process_group(0);
     }
     let mut system_prompt = agent.instructions.clone();
-    let extension_dir = if !report_outcome_enabled && runtime.structured_history.is_empty() {
-        None
+    let extension_dir =
+        tempfile::tempdir().map_err(|error| format!("Could not prepare Pi extension: {error}"))?;
+    let extension = extension_dir.path().join("report-outcome.mjs");
+    std::fs::write(&extension, include_str!("pi_report_outcome.js"))
+        .map_err(|error| format!("Could not prepare Pi extension: {error}"))?;
+    command.arg("--extension").arg(extension);
+    command.env(
+        "BATON_PI_OUTCOME_FILE",
+        extension_dir.path().join("outcome.json"),
+    );
+    let history_path = extension_dir.path().join("structured-handoff-history.json");
+    std::fs::write(
+        &history_path,
+        serde_json::to_vec(&runtime.structured_history).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| format!("Write structured handoff history: {error}"))?;
+    command.env("BATON_PI_HANDOFF_HISTORY_PATH", history_path);
+    command.env(
+        "BATON_PI_REPORT_OUTCOME_DESCRIPTION",
+        report_outcome_description(allowed_outcomes),
+    );
+    let tool_outcomes = if allowed_outcomes.is_empty() {
+        vec![Outcome::Completed]
     } else {
-        let dir = tempfile::tempdir()
-            .map_err(|error| format!("Could not prepare Pi extension: {error}"))?;
-        let extension = dir.path().join("report-outcome.mjs");
-        std::fs::write(&extension, include_str!("pi_report_outcome.js"))
-            .map_err(|error| format!("Could not prepare Pi extension: {error}"))?;
-        command.arg("--extension").arg(extension);
-        command.env("BATON_PI_OUTCOME_FILE", dir.path().join("outcome.json"));
-        let history_path = dir.path().join("structured-handoff-history.json");
-        std::fs::write(
-            &history_path,
-            serde_json::to_vec(&runtime.structured_history).map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| format!("Write structured handoff history: {error}"))?;
-        command.env("BATON_PI_HANDOFF_HISTORY_PATH", history_path);
-        command.env(
-            "BATON_PI_REPORT_OUTCOME_ENABLED",
-            report_outcome_enabled.to_string(),
-        );
-        let tool_outcomes = if allowed_outcomes.is_empty() && report_outcome_enabled {
-            vec![Outcome::Completed]
-        } else {
-            allowed_outcomes.to_vec()
-        };
-        command.env(
-            "BATON_PI_ALLOWED_OUTCOMES",
-            serde_json::to_string(&tool_outcomes).map_err(|error| error.to_string())?,
-        );
-        if !runtime.structured_history.is_empty() {
-            system_prompt.push_str("\n\nUse get_structured_handoff(attempt) to retrieve the complete persisted report when a bounded-context notice says details were omitted.");
-        }
-        Some(dir)
+        allowed_outcomes.to_vec()
     };
+    command.env(
+        "BATON_PI_ALLOWED_OUTCOMES",
+        serde_json::to_string(&tool_outcomes).map_err(|error| error.to_string())?,
+    );
+    if !runtime.structured_history.is_empty() {
+        system_prompt.push_str("\n\nUse get_structured_handoff(attempt) to retrieve the complete persisted report when a bounded-context notice says details were omitted.");
+    }
     command.current_dir(directory).args([
         "--print",
         "--no-extensions",
@@ -730,44 +699,25 @@ fn execute_once(
     }
     let output = String::from_utf8(collected.stdout)
         .map_err(|_| "Pi returned non-UTF-8 output".to_owned())?;
-    if extension_dir.is_some() {
-        let path = extension_dir
-            .as_ref()
-            .ok_or("Pi outcome extension was not prepared")?
-            .path()
-            .join("outcome.json");
-        match std::fs::File::open(path) {
-            Ok(file) => {
-                let (data, truncated) = read_capped(file, 16 * 1024 * 1024);
-                if truncated {
-                    return Err("Pi outcome exceeded the 16 MiB limit".into());
-                }
-                if let Ok(result) = serde_json::from_slice::<serde_json::Value>(&data)
-                    && let (Some(outcome), Some(summary), Some(loop_complete)) = (
-                        result
-                            .get("outcome")
-                            .cloned()
-                            .and_then(|value| serde_json::from_value::<Outcome>(value).ok()),
-                        result.get("summary").and_then(serde_json::Value::as_str),
-                        result
-                            .get("loop_complete")
-                            .and_then(serde_json::Value::as_bool),
-                    )
-                    && (allowed_outcomes.contains(&outcome)
-                        || (allowed_outcomes.is_empty() && outcome == Outcome::Completed))
-                {
-                    let structured_handoff = parse_structured_handoff(&result)?;
-                    runtime.decision = Some(AgentDecision {
-                        loop_complete,
-                        outcome,
-                        summary: summary.to_owned(),
-                        structured_handoff,
-                    });
+    let path = extension_dir.path().join("outcome.json");
+    match std::fs::File::open(path) {
+        Ok(file) => {
+            let (data, truncated) = read_capped(file, 16 * 1024 * 1024);
+            if truncated {
+                return Err("Pi outcome exceeded the 16 MiB limit".into());
+            }
+            match serde_json::from_slice::<serde_json::Value>(&data) {
+                Ok(report) => match AgentDecision::from_report(report, allowed_outcomes) {
+                    Ok(decision) => runtime.decision = Some(decision),
+                    Err(error) => runtime.report_error = Some(error),
+                },
+                Err(error) => {
+                    runtime.report_error = Some(format!("Invalid report_outcome payload: {error}"));
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("Read Pi outcome: {error}")),
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Read Pi outcome: {error}")),
     }
     Ok(output)
 }

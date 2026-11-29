@@ -147,6 +147,9 @@ impl<R: AgentRuntime + ?Sized> AgentRuntime for CancellableRuntime<'_, R> {
     fn take_decision(&mut self) -> Option<AgentDecision> {
         self.runtime.take_decision()
     }
+    fn take_report_error(&mut self) -> Option<String> {
+        self.runtime.take_report_error()
+    }
     fn take_events(&mut self) -> Vec<String> {
         self.runtime.take_events()
     }
@@ -628,6 +631,7 @@ pub fn validate_agent_response(
     allowed_outcomes: &[Outcome],
     output: String,
     decision: Option<AgentDecision>,
+    report_error: Option<String>,
 ) -> Result<
     (
         Outcome,
@@ -649,17 +653,11 @@ pub fn validate_agent_response(
             decision.and_then(|decision| decision.structured_handoff),
         )
     } else {
-        let decision = decision
-            .ok_or_else(|| "Agent completed without reporting a pipeline outcome".to_owned())?;
-        if !allowed_outcomes.contains(&decision.outcome) {
-            return Err("Agent reported an outcome not allowed by this pipeline step".into());
-        }
-        if decision.summary.trim().is_empty() {
-            return Err("Pipeline outcome summary must not be empty".into());
-        }
-        if decision.summary.len() > MAX_HANDOFF_BYTES {
-            return Err("Pipeline outcome summary exceeds 16384 bytes".into());
-        }
+        let decision = decision.ok_or_else(|| {
+            report_error
+                .unwrap_or_else(|| "Agent completed without reporting a pipeline outcome".into())
+        })?;
+        decision.validate(allowed_outcomes)?;
         (
             decision.outcome,
             decision.summary,
@@ -694,7 +692,7 @@ pub fn report_repair_prompt(error: &str, allowed_outcomes: &[Outcome]) -> String
             .join(", ")
     };
     format!(
-        "Baton rejected your previous report: {error}. The task work is complete; do not repeat or modify it. Call report_outcome again with an allowed outcome ({allowed}) and a valid structured_handoff. Correct only the report."
+        "Baton rejected your previous report: {error}. Preserve completed work and continue unfinished work if needed. Correct the report with an allowed outcome ({allowed}) and a valid structured_handoff; do not claim completion until the task is finished."
     )
 }
 
@@ -1267,6 +1265,7 @@ pub fn execute_graph(
         };
         let usage = std::cell::RefCell::new(None);
         let completed_iteration_usage = std::cell::RefCell::new(None);
+        let report_error = std::cell::RefCell::new(None);
         let result = if history_unavailable {
             Err("Runtime does not support resuming this agent's session".to_owned())
         } else {
@@ -1349,13 +1348,20 @@ pub fn execute_graph(
                             *completed_iteration_usage.borrow_mut() = Some(combined.clone());
                             *usage.borrow_mut() = Some(combined);
                         }
+                        *report_error.borrow_mut() = guarded.take_report_error();
                         Ok((output, guarded.take_decision()))
                     });
                 let (output, decision) = match loop_result {
                     Ok(result) => result,
                     Err(error) => break Err(error),
                 };
-                match validate_agent_response(step, &allowed_outcomes, output, decision) {
+                match validate_agent_response(
+                    step,
+                    &allowed_outcomes,
+                    output,
+                    decision,
+                    report_error.borrow_mut().take(),
+                ) {
                     Ok(response) => break Ok(response),
                     Err(error) if retries < MAX_REPORT_RETRIES => {
                         retries += 1;
@@ -1475,6 +1481,36 @@ pub fn execute_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_validation_error_is_forwarded_to_the_repair_path() {
+        let step = PipelineStep {
+            id: "step".into(),
+            name: "Step".into(),
+            max_attempts: None,
+            kind: crate::domain::project::PipelineStepKind::Agent {
+                agent_id: "agent".into(),
+                prompt: String::new(),
+                include_task: None,
+            },
+            transitions: vec![crate::domain::project::Transition {
+                outcome: Outcome::Completed,
+                to: None,
+            }],
+        };
+        let error = validate_agent_response(
+            &step,
+            &[Outcome::Completed],
+            String::new(),
+            None,
+            Some("Structured handoff summary must not be blank".into()),
+        )
+        .unwrap_err();
+        assert_eq!(error, "Structured handoff summary must not be blank");
+        let repair = report_repair_prompt(&error, &[Outcome::Completed]);
+        assert!(repair.contains(&error));
+        assert!(repair.contains("continue unfinished work if needed"));
+    }
 
     #[test]
     fn ralph_loop_repeats_with_previous_output_until_completion_marker() {

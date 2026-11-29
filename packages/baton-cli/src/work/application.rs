@@ -442,6 +442,7 @@ impl WorkApplication {
                             None => usage_incomplete = true,
                         }
                         trace.extend(runtime.take_trace());
+                        let report_error = runtime.take_report_error();
                         let decision = runtime.take_decision();
                         if decision.as_ref().is_some_and(|decision| !decision.loop_complete) {
                             runtime_input = format!("{loop_input}\n\nPrevious iteration result:\n{output}\n\nContinue working and call report_outcome with loop_complete=true only when complete.");
@@ -452,6 +453,7 @@ impl WorkApplication {
                             &allowed,
                             output,
                             decision,
+                            report_error,
                         ) {
                             Ok((outcome, summary, structured_handoff)) => {
                                 let usage = usage.borrow().clone().map(|usage| {
