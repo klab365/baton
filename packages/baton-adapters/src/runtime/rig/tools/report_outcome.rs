@@ -51,19 +51,18 @@ impl Tool for ReportOutcome {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        let allowed = self
-            .allowed
-            .iter()
-            .map(outcome_name)
-            .collect::<Vec<_>>()
-            .join(", ");
-        if self.allowed.is_empty() {
-            "Sequential pipeline agent steps must use this tool on every iteration. Set loop_complete=false to continue the same step and true only when finished. Non-pipeline agent runs may omit it. Keep the final response as the legacy text handoff. Use outcome `completed`. Structured schema: {version: 1, summary: nonblank string, findings?: [{id: stable unique string, status: open|resolved|accepted, description: nonblank string}], verification?: [{description: nonblank string, result: nonblank string}], nextAction?: nonblank string}. Example: {\"version\":1,\"summary\":\"Ready\",\"findings\":[{\"id\":\"F-1\",\"status\":\"open\",\"description\":\"Add coverage\"}]}. Maximum 128 findings and 16384 JSON bytes. Agent verification is an assertion, not independent verification.".into()
+        let allowed = if self.allowed.is_empty() {
+            "completed".to_owned()
         } else {
-            format!(
-                "Required control tool for this branching pipeline step. Set loop_complete=false to continue this agent step, true only when finished. Allowed outcomes: {allowed}. For blocked outcomes, include a blocker_reason; human_action is optional. Include the complete authoritative handoff for the next step in summary. Structured_handoff schema (required for every pipeline agent step): {{version: 1, summary: nonblank string, findings?: [{{id: stable unique string, status: open|resolved|accepted, description: nonblank string}}], verification?: [{{description: nonblank string, result: nonblank string}}], nextAction?: nonblank string}}. Example: {{\"version\":1,\"summary\":\"Ready\",\"findings\":[{{\"id\":\"F-1\",\"status\":\"open\",\"description\":\"Add coverage\"}}]}}. Maximum 128 findings and 16384 JSON bytes. Agent verification is an assertion, not independent verification."
-            )
-        }
+            self.allowed
+                .iter()
+                .map(outcome_name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "Use this control tool to report each agent turn. Set loop_complete=false to continue the same step and true only when finished. Allowed outcomes: {allowed}. For blocked outcomes, include a blocker_reason; human_action is optional. Include the complete handoff in summary and provide a version-1 structured_handoff: {{version: 1, summary: nonblank string, findings?: [{{id: stable unique string, status: open|resolved|accepted, description: nonblank string}}], verification?: [{{description: nonblank string, result: nonblank string}}], nextAction?: nonblank string}}. Example: {{\"version\":1,\"summary\":\"Ready\",\"findings\":[{{\"id\":\"F-1\",\"status\":\"open\",\"description\":\"Add coverage\"}}]}}. Maximum 128 findings and 16384 JSON bytes. Agent verification is an assertion, not independent verification."
+        )
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -277,7 +276,13 @@ mod tests {
     async fn sequential_report_outcome_is_optional_and_accepts_only_completed() {
         let decision = Arc::new(Mutex::new(None));
         let tool = ReportOutcome::new(vec![], decision.clone());
-        assert!(tool.description().contains("must use this tool"));
+        let description = tool.description();
+        assert!(description.contains("Use this control tool to report each agent turn"));
+        assert!(description.contains("Allowed outcomes: completed"));
+        assert_eq!(
+            description,
+            ReportOutcome::new(vec![Outcome::Completed], Arc::new(Mutex::new(None))).description()
+        );
         assert_eq!(
             tool.parameters()["properties"]["outcome"]["enum"],
             serde_json::json!(["completed"])

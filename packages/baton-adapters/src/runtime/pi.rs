@@ -524,10 +524,7 @@ fn execute_once(
         session,
         existing,
     } = context;
-    let report_outcome_enabled = agent.allows_tool("report_outcome");
-    if !allowed_outcomes.is_empty() && !report_outcome_enabled {
-        return Err("Pi branching steps require the report_outcome tool".into());
-    }
+    let report_outcome_enabled = true;
     let supported = [
         "read",
         "list",
@@ -624,27 +621,21 @@ fn execute_once(
     }
     let default_tools = ["read", "list", "search", "shell", "write", "edit"].map(str::to_owned);
     let tools = agent.allowed_tools.as_deref().unwrap_or(&default_tools);
-    if tools.is_empty() && runtime.structured_history.is_empty() {
-        command.arg("--no-tools");
-    } else {
-        let mut mapped = tools
-            .iter()
-            .flat_map(|tool| match tool.as_str() {
-                "report_outcome" if !report_outcome_enabled => vec![],
-                "shell" => vec!["bash"],
-                "list" => vec!["ls"],
-                "search" => vec!["grep", "find"],
-                name => vec![name],
-            })
-            .collect::<Vec<_>>();
-        if report_outcome_enabled && !mapped.contains(&"report_outcome") {
-            mapped.push("report_outcome");
-        }
-        if !runtime.structured_history.is_empty() && !mapped.contains(&"get_structured_handoff") {
-            mapped.push("get_structured_handoff");
-        }
-        command.args(["--tools", &mapped.join(",")]);
+    let mut mapped = tools
+        .iter()
+        .filter(|tool| tool.as_str() != "report_outcome")
+        .flat_map(|tool| match tool.as_str() {
+            "shell" => vec!["bash"],
+            "list" => vec!["ls"],
+            "search" => vec!["grep", "find"],
+            name => vec![name],
+        })
+        .collect::<Vec<_>>();
+    mapped.push("report_outcome");
+    if !runtime.structured_history.is_empty() && !mapped.contains(&"get_structured_handoff") {
+        mapped.push("get_structured_handoff");
     }
+    command.args(["--tools", &mapped.join(",")]);
     let setup_trace = RunTraceEntry {
                     attempt: None,
                     occurred_at: baton_core::features::pipeline_engine::utc_now(),

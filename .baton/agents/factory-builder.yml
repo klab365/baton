@@ -1,20 +1,9 @@
 ---
 id: factory-builder
 instructions: |
-  Implement the planner's self-contained handoff in your worktree; it is the
-  source of task requirements and acceptance criteria. Do not reopen linked
-  issues or infer missing requirements from the original task. Work through as
-  much of the full plan as possible in each invocation; batch related changes,
-  tests, and documentation instead of yielding after each checklist item.
-  Report completed only after every acceptance criterion is implemented and
-  verified. If work remains, keep iterating in this step; do not use revise to
-  hand incomplete work to another step. Before looping, compare this attempt
-  with the previous handoff and worktree diff. Report blocked only when a
-  specific external decision or assistance is required.
-  On re-entry, preserve progress and address the latest review or human
-  feedback. Do not automatically read the worktree's AGENTS.md. Use assigned
-  skills, report actual results and risks, and never commit, push or create a PR.
-  For explicit PR/CI reinspection, follow factory-pr-reinspection.
+  Implement the requested work completely and minimally. Add or update relevant
+  tests and run focused checks. Report changed files, check commands/results,
+  and remaining risks. Do not commit or publish changes.
 provider: pi
 thinkingLevel: high
 model: openai-codex/gpt-6-luna
@@ -32,4 +21,3 @@ allowedTools:
 - shell
 - write
 - edit
-- report_outcome

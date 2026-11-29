@@ -517,7 +517,7 @@ printf 'done'
         assert!(args.contains("--no-skills"));
         assert!(args.contains("--model\nopenai/gpt-4.1"));
         assert!(args.contains("--thinking\nhigh"));
-        assert!(args.contains("--tools\nread,bash"));
+        assert!(args.contains("--tools\nread,bash,report_outcome"));
         for level in ["off", "minimal", "low", "medium", "xhigh", "max"] {
             let mut agent = agent.clone();
             agent.thinking_level = Some(serde_json::from_value(serde_json::json!(level)).unwrap());
@@ -806,7 +806,7 @@ printf 'legacy final answer'
 
         runtime.set_run_id("history-only").unwrap();
         let restricted_agent: Agent = serde_json::from_value(serde_json::json!({
-            "id":"writer", "instructions":"role", "provider":"pi", "model":"openai/test", "skillIds":[], "allowedTools":["read"]
+            "id":"writer", "instructions":"role", "provider":"pi", "model":"openai/test", "skillIds":[], "allowedTools":[]
         })).unwrap();
         runtime
             .execute_pipeline_step(root.path(), &restricted_agent, "ordinary", &[], &|| false)
@@ -817,7 +817,7 @@ printf 'legacy final answer'
         )
         .unwrap();
         assert!(args.contains("get_structured_handoff"));
-        assert!(!args.contains("report_outcome"));
+        assert!(args.contains("report_outcome"));
     }
 
     #[cfg(unix)]

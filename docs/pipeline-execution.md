@@ -26,7 +26,7 @@ The loop inside an agent step and transitions between steps are separate mechani
 
 ## Agent-step loop
 
-Every pipeline agent step runs as a bounded Ralph loop:
+Every Rig/Pi pipeline agent step receives Baton’s automatically injected `report_outcome` control tool, separate from the agent's configurable work tools, and runs as a bounded Ralph loop:
 
 1. Baton invokes the configured agent with the step context and task instructions.
 2. The agent must call `report_outcome`, including a structured handoff and an explicit `loop_complete` boolean.

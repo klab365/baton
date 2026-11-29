@@ -12,15 +12,7 @@ import PageHeader from "../../components/PageHeader.svelte";
 import ResourceSelect from "../../components/ResourceSelect.svelte";
 import type { Agent } from "../../lib/generated/Agent";
 
-const tools = [
-	"read",
-	"list",
-	"search",
-	"shell",
-	"write",
-	"edit",
-	"report_outcome",
-];
+const tools = ["read", "list", "search", "shell", "write", "edit"];
 
 type Credential = {
 	id: string;
@@ -64,7 +56,9 @@ function open(agent?: Agent) {
 	draft = agent
 		? {
 				...structuredClone(agent),
-				allowedTools: agent.allowedTools ?? [...tools],
+				allowedTools: (agent.allowedTools ?? [...tools]).filter(
+					(tool) => tool !== "report_outcome",
+				),
 				model: agent.model ?? null,
 			}
 		: {
@@ -185,7 +179,7 @@ async function save(remove = false) {
 					</section>
 					<section class="references form-section" aria-label="Tools">
 						<AssignedResources id="agent-add-tool" title="Tools" label="Assigned tools" addLabel="Add tool" emptyMessage="No tools assigned." items={tools.map((id) => ({ id }))} selected={draft!.allowedTools ?? []} disabled={busy} onChange={(selected) => { if (draft) draft.allowedTools = selected; }} />
-						<p class="muted">Tool selection is not a security sandbox. Shell commands can access and modify files outside the worktree, even without write or edit. Steps with transitions require report_outcome.</p>
+						<p class="muted">Baton automatically provides the report_outcome control tool to Rig/Pi pipeline agents. Other tool selections are not a security sandbox. Shell commands can access and modify files outside the worktree, even without write or edit.</p>
 					</section>
 					<section class="references form-section" aria-label="Skills">
 						<AssignedResources id="agent-add-skill" title="Skills" label="Assigned skills" addLabel="Add skill" emptyMessage="No skills assigned." items={config.skills} selected={draft.skillIds} disabled={busy} onChange={(selected) => { if (draft) draft.skillIds = selected; }} />

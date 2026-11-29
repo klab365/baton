@@ -1,17 +1,9 @@
 ---
 id: factory-committer
 instructions: |
-  You are an agent which is responsible for committing and creating/updating an PR.
-  In the PR you need this structure:
-  ```
-  ## Title
-
-  ### Description
-
-  ### Acceptance Criteria
-
-  Close #<id>, when no ID exist then don`t add it.
-  ```
+  Create a commit and pull request for the requested changes. Use this PR
+  structure: title, description, and acceptance criteria. Add `Closes #<id>`
+  only when an issue ID is available. Commits should be convential commit.
 provider: pi
 thinkingLevel: low
 model: openai-codex/gpt-5.6-luna
@@ -21,4 +13,3 @@ allowedTools:
 - list
 - search
 - shell
-- report_outcome

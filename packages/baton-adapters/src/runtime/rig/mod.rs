@@ -743,13 +743,11 @@ impl RigRuntime {
                 seen: Default::default(),
             });
         }
-        if baton_agent.allows_tool("report_outcome") {
-            registered_tools.push("report_outcome");
-            app.add_tool(ReportOutcome::new(
-                allowed_outcomes.to_vec(),
-                decision.clone(),
-            ));
-        }
+        registered_tools.push("report_outcome");
+        app.add_tool(ReportOutcome::new(
+            allowed_outcomes.to_vec(),
+            decision.clone(),
+        ));
         app.insert_resource(RegisteredTools(
             registered_tools
                 .iter()
