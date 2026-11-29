@@ -75,15 +75,11 @@ pub enum ThinkingLevel {
 }
 
 impl Agent {
-    pub const TOOLS: &'static [&'static str] = &[
-        "read",
-        "list",
-        "search",
-        "shell",
-        "write",
-        "edit",
-        "report_outcome",
-    ];
+    pub const TOOLS: &'static [&'static str] =
+        &["read", "list", "search", "shell", "write", "edit"];
+
+    /// Accepted in existing configuration files but never user-configurable.
+    pub const LEGACY_CONTROL_TOOLS: &'static [&'static str] = &["report_outcome"];
 
     pub fn allows_tool(&self, tool: &str) -> bool {
         self.allowed_tools
@@ -338,7 +334,9 @@ impl ProjectConfig {
             if let Some(tools) = &agent.allowed_tools {
                 ids("agent.allowedTools", tools.iter().map(String::as_str))?;
                 for tool in tools {
-                    if !Agent::TOOLS.contains(&tool.as_str()) {
+                    if !Agent::TOOLS.contains(&tool.as_str())
+                        && !Agent::LEGACY_CONTROL_TOOLS.contains(&tool.as_str())
+                    {
                         return Err(format!("Agent {:?} has unknown tool {tool:?}", agent.id));
                     }
                 }
@@ -388,16 +386,6 @@ impl ProjectConfig {
                     PipelineStepKind::Human => {}
                     PipelineStepKind::Agent { agent_id, .. } => {
                         reference(&format!("{step_path}.agentId"), agent_id, &agents)?;
-                        if self
-                            .agents
-                            .iter()
-                            .find(|agent| agent.id == *agent_id)
-                            .is_some_and(|agent| !agent.allows_tool("report_outcome"))
-                        {
-                            return Err(format!(
-                                "{step_path}: agent {agent_id:?} must allow report_outcome to provide its required structured handoff"
-                            ));
-                        }
                     }
                 }
                 let mut outcomes = Vec::new();
@@ -1017,11 +1005,7 @@ mod project_identity_tests {
         let pipeline = r#"[{"id":"p","steps":[{"id":"s","name":"Step","type":"agent","agentId":"planner","transitions":[{"outcome":"completed","to":null}]}]}]"#;
         let config =
             format!(r#"{{"schemaVersion":7,"agents":[{explicit}],"pipelines":{pipeline}}}"#);
-        assert!(
-            parse_config(&config)
-                .unwrap_err()
-                .contains("report_outcome")
-        );
+        assert!(parse_config(&config).is_ok());
         assert!(
             parse_config(&config.replace(
                 "\"allowedTools\":[]",

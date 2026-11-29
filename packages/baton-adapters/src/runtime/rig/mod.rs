@@ -420,6 +420,7 @@ type RigExecutionResult = Result<
     (
         String,
         Option<AgentDecision>,
+        Option<String>,
         Vec<RunTraceEntry>,
         Option<baton_core::domain::pipeline::ModelUsage>,
     ),
@@ -688,6 +689,7 @@ impl RigRuntime {
                 StepPlugin,
             ));
         let decision = Arc::new(Mutex::new(None));
+        let report_error = Arc::new(Mutex::new(None));
         let handoff_history = Arc::new(Mutex::new(agent_context.structured_history.to_vec()));
         let mut registered_tools = vec!["get_structured_handoff"];
         app.add_tool(GetHandoff::new(handoff_history));
@@ -743,13 +745,12 @@ impl RigRuntime {
                 seen: Default::default(),
             });
         }
-        if baton_agent.allows_tool("report_outcome") {
-            registered_tools.push("report_outcome");
-            app.add_tool(ReportOutcome::new(
-                allowed_outcomes.to_vec(),
-                decision.clone(),
-            ));
-        }
+        registered_tools.push("report_outcome");
+        app.add_tool(ReportOutcome::with_report_error(
+            allowed_outcomes.to_vec(),
+            decision.clone(),
+            report_error.clone(),
+        ));
         app.insert_resource(RegisteredTools(
             registered_tools
                 .iter()
@@ -923,7 +924,11 @@ impl RigRuntime {
                     .map_err(|e| format!("Clear Rig execution marker: {e}"))?;
                 let usage = app.world_mut().resource_mut::<UsageAccumulator>().finish();
                 let usage = price_usage(usage, &model_config.provider, &model_config.model);
-                return Ok((answer, decision, trace, usage));
+                let report_error = report_error
+                    .lock()
+                    .map_err(|_| "Pipeline report error state is unavailable".to_owned())?
+                    .take();
+                return Ok((answer, decision, report_error, trace, usage));
             }
             if cancelled() {
                 app.world_mut()

@@ -26,6 +26,7 @@ pub struct ConfiguredRuntime {
     pub(super) structured_history: Vec<baton_core::domain::pipeline::StructuredHandoffAttempt>,
     fake: super::FakeRuntime,
     pub(super) decision: Option<AgentDecision>,
+    pub(super) report_error: Option<String>,
     pub(super) trace: Vec<RunTraceEntry>,
     usage: Option<baton_core::domain::pipeline::ModelUsage>,
     credentials: Arc<dyn baton_core::ports::credentials::CredentialRepository>,
@@ -47,6 +48,7 @@ impl ConfiguredRuntime {
             structured_history: Vec::new(),
             fake: super::FakeRuntime::default(),
             decision: None,
+            report_error: None,
             trace: Vec::new(),
             usage: None,
             credentials,
@@ -209,6 +211,7 @@ impl AgentRuntime for ConfiguredRuntime {
         ) -> Result<(), String>,
     ) -> Result<String, String> {
         self.decision = None;
+        self.report_error = None;
         self.trace.clear();
         self.usage = None;
         let resolved = baton_core::features::skills::resolve(agent, &self.skills)?;
@@ -227,29 +230,31 @@ impl AgentRuntime for ConfiguredRuntime {
                 } else {
                     None
                 };
-                let (output, decision, trace, usage) = super::rig::RigRuntime::execute(
-                    directory,
-                    agent,
-                    &self.skills,
-                    input,
-                    super::rig::RigAgentContext {
+                let (output, decision, report_error, trace, usage) =
+                    super::rig::RigRuntime::execute(
+                        directory,
                         agent,
-                        run_id: &self.run_id,
-                        session_root: &self.auth_root,
-                        history_required: self.history_required,
-                        credential: runtime_credential,
-                        auth_store_dir: agent
-                            .credential_id
-                            .as_ref()
-                            .map(|id| self.auth_root.join("auth").join(id)),
-                        structured_history: &self.structured_history,
-                        observer,
-                        handler_override: None,
-                    },
-                    allowed_outcomes,
-                    cancelled,
-                )?;
+                        &self.skills,
+                        input,
+                        super::rig::RigAgentContext {
+                            agent,
+                            run_id: &self.run_id,
+                            session_root: &self.auth_root,
+                            history_required: self.history_required,
+                            credential: runtime_credential,
+                            auth_store_dir: agent
+                                .credential_id
+                                .as_ref()
+                                .map(|id| self.auth_root.join("auth").join(id)),
+                            structured_history: &self.structured_history,
+                            observer,
+                            handler_override: None,
+                        },
+                        allowed_outcomes,
+                        cancelled,
+                    )?;
                 self.decision = decision;
+                self.report_error = report_error;
                 self.trace = trace;
                 self.usage = usage;
                 Ok(output)
@@ -286,6 +291,9 @@ impl AgentRuntime for ConfiguredRuntime {
     }
     fn take_decision(&mut self) -> Option<AgentDecision> {
         self.decision.take()
+    }
+    fn take_report_error(&mut self) -> Option<String> {
+        self.report_error.take()
     }
     fn take_trace(&mut self) -> Vec<RunTraceEntry> {
         std::mem::take(&mut self.trace)
@@ -517,7 +525,7 @@ printf 'done'
         assert!(args.contains("--no-skills"));
         assert!(args.contains("--model\nopenai/gpt-4.1"));
         assert!(args.contains("--thinking\nhigh"));
-        assert!(args.contains("--tools\nread,bash"));
+        assert!(args.contains("--tools\nread,bash,report_outcome"));
         for level in ["off", "minimal", "low", "medium", "xhigh", "max"] {
             let mut agent = agent.clone();
             agent.thinking_level = Some(serde_json::from_value(serde_json::json!(level)).unwrap());
@@ -589,11 +597,15 @@ printf 'done'
         );
         assert!(runtime.take_decision().is_none());
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), "x");
-        std::fs::write(&pi, format!("#!/bin/sh\ncat > /dev/null\nprintf x >> '{}'\nprintf '{{\"outcome\":\"approved\",\"summary\":\"wrong\"}}' > \"$BATON_PI_OUTCOME_FILE\"\n", calls.display())).unwrap();
+        std::fs::write(&pi, format!("#!/bin/sh\ncat > /dev/null\nprintf x >> '{}'\nprintf '{{\"loop_complete\":true,\"outcome\":\"approved\",\"summary\":\"wrong\"}}' > \"$BATON_PI_OUTCOME_FILE\"\n", calls.display())).unwrap();
         runtime
             .execute_pipeline_step(root.path(), &agent, "task", &allowed, &|| false)
             .unwrap();
         assert!(runtime.take_decision().is_none());
+        assert_eq!(
+            runtime.take_report_error().as_deref(),
+            Some("Outcome is not configured for this pipeline step")
+        );
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), "xx");
         std::fs::write(
             &pi,
@@ -806,7 +818,7 @@ printf 'legacy final answer'
 
         runtime.set_run_id("history-only").unwrap();
         let restricted_agent: Agent = serde_json::from_value(serde_json::json!({
-            "id":"writer", "instructions":"role", "provider":"pi", "model":"openai/test", "skillIds":[], "allowedTools":["read"]
+            "id":"writer", "instructions":"role", "provider":"pi", "model":"openai/test", "skillIds":[], "allowedTools":[]
         })).unwrap();
         runtime
             .execute_pipeline_step(root.path(), &restricted_agent, "ordinary", &[], &|| false)
@@ -817,7 +829,7 @@ printf 'legacy final answer'
         )
         .unwrap();
         assert!(args.contains("get_structured_handoff"));
-        assert!(!args.contains("report_outcome"));
+        assert!(args.contains("report_outcome"));
     }
 
     #[cfg(unix)]

@@ -16,6 +16,186 @@ pub struct AgentDecision {
     pub structured_handoff: Option<crate::domain::pipeline::StructuredHandoff>,
 }
 
+impl AgentDecision {
+    /// Parses and validates the runtime-independent `report_outcome` payload.
+    pub fn from_report(
+        value: serde_json::Value,
+        allowed_outcomes: &[Outcome],
+    ) -> Result<Self, String> {
+        #[derive(serde::Deserialize)]
+        struct Report {
+            loop_complete: bool,
+            outcome: Outcome,
+            summary: String,
+            blocker_reason: Option<String>,
+            human_action: Option<String>,
+            #[serde(alias = "structuredHandoff")]
+            structured_handoff: Option<serde_json::Value>,
+        }
+
+        let report: Report = serde_json::from_value(value)
+            .map_err(|error| format!("Invalid report_outcome payload: {error}"))?;
+        let outcome_allowed = if allowed_outcomes.is_empty() {
+            report.outcome == Outcome::Completed
+        } else {
+            allowed_outcomes.contains(&report.outcome)
+        };
+        if !outcome_allowed {
+            return Err("Outcome is not configured for this pipeline step".into());
+        }
+
+        let mut summary = report.summary.trim().to_owned();
+        if summary.is_empty() {
+            return Err("Summary must not be empty".into());
+        }
+        if report.outcome == Outcome::Blocked {
+            let reason = report.blocker_reason.as_deref().unwrap_or_default().trim();
+            if reason.is_empty() {
+                return Err("Blocked outcomes require a blocker reason".into());
+            }
+            summary.push_str(&format!("\n\nBlocker: {reason}"));
+            if let Some(action) = report.human_action.as_deref().map(str::trim)
+                && !action.is_empty()
+            {
+                summary.push_str(&format!("\nHuman action needed: {action}"));
+            }
+        }
+        if summary.len() > MAX_HANDOFF_BYTES {
+            return Err(format!(
+                "Summary must contain 1 to {MAX_HANDOFF_BYTES} bytes"
+            ));
+        }
+        let structured_handoff = report
+            .structured_handoff
+            .map(|value| {
+                crate::domain::pipeline::StructuredHandoff::parse(
+                    &serde_json::to_vec(&value).map_err(|error| error.to_string())?,
+                )
+            })
+            .transpose()?;
+
+        let decision = Self {
+            loop_complete: report.loop_complete,
+            outcome: report.outcome,
+            summary,
+            structured_handoff,
+        };
+        decision.validate(allowed_outcomes)?;
+        Ok(decision)
+    }
+
+    pub fn validate(&self, allowed_outcomes: &[Outcome]) -> Result<(), String> {
+        let outcome_allowed = if allowed_outcomes.is_empty() {
+            self.outcome == Outcome::Completed
+        } else {
+            allowed_outcomes.contains(&self.outcome)
+        };
+        if !outcome_allowed {
+            return Err("Agent reported an outcome not allowed by this pipeline step".into());
+        }
+        if self.summary.trim().is_empty() {
+            return Err("Pipeline outcome summary must not be empty".into());
+        }
+        if self.summary.len() > MAX_HANDOFF_BYTES {
+            return Err("Pipeline outcome summary exceeds 16384 bytes".into());
+        }
+        if let Some(handoff) = &self.structured_handoff {
+            handoff.validate()?;
+        }
+        Ok(())
+    }
+}
+
+pub fn outcome_name(outcome: &Outcome) -> String {
+    serde_json::to_value(outcome)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+pub fn report_outcome_description(allowed_outcomes: &[Outcome]) -> String {
+    let allowed = if allowed_outcomes.is_empty() {
+        "completed".to_owned()
+    } else {
+        allowed_outcomes
+            .iter()
+            .map(outcome_name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "Use this control tool to report each agent turn. Set loop_complete=false to continue the same step and true only when finished. Allowed outcomes: {allowed}. For blocked outcomes, include a blocker_reason; human_action is optional. Include the complete handoff in summary. The version-1 structured_handoff requires a nonblank summary and may include findings (stable unique ID, open/resolved/accepted status, nonblank description), verification evidence (description and result), and nextAction. Maximum 128 findings and 16384 JSON bytes. Agent verification is an assertion, not independently verified."
+    )
+}
+
+#[cfg(test)]
+mod report_outcome_tests {
+    use super::{AgentDecision, report_outcome_description};
+    use crate::domain::project::Outcome;
+    use serde_json::json;
+
+    #[test]
+    fn report_parsing_applies_blocker_details_and_validates_allowed_outcomes() {
+        let decision = AgentDecision::from_report(
+            json!({
+                "loop_complete": true,
+                "outcome": "blocked",
+                "summary": " Waiting ",
+                "blocker_reason": " missing access ",
+                "human_action": " grant access ",
+                "structured_handoff": {"version": 1, "summary": "Waiting"}
+            }),
+            &[Outcome::Blocked],
+        )
+        .unwrap();
+        assert_eq!(
+            decision.summary,
+            "Waiting\n\nBlocker: missing access\nHuman action needed: grant access"
+        );
+        assert!(
+            AgentDecision::from_report(
+                json!({"loop_complete": true, "outcome": "revise", "summary": "Ready"}),
+                &[Outcome::Completed]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn empty_outcomes_allow_only_completed_and_shared_description_is_stable() {
+        let report = json!({"loop_complete": true, "outcome": "completed", "summary": "Ready"});
+        assert_eq!(
+            AgentDecision::from_report(report, &[]).unwrap().outcome,
+            Outcome::Completed
+        );
+        assert!(
+            AgentDecision::from_report(
+                json!({"loop_complete": true, "outcome": "revise", "summary": "Ready"}),
+                &[]
+            )
+            .is_err()
+        );
+        assert_eq!(
+            report_outcome_description(&[]),
+            report_outcome_description(&[Outcome::Completed])
+        );
+    }
+
+    #[test]
+    fn report_parser_rejects_invalid_handoffs_and_blank_blockers() {
+        assert!(AgentDecision::from_report(
+            json!({"loop_complete": true, "outcome": "completed", "summary": "Ready", "structured_handoff": {"version": 2, "summary": "Bad"}}),
+            &[Outcome::Completed]
+        )
+        .is_err());
+        assert!(AgentDecision::from_report(
+            json!({"loop_complete": true, "outcome": "blocked", "summary": "Waiting", "blocker_reason": " "}),
+            &[Outcome::Blocked]
+        )
+        .is_err());
+    }
+}
+
 /// Sanitized runtime observation independent of the bounded activity trace.
 #[derive(Debug, Clone)]
 pub enum RuntimeObservation {
@@ -23,8 +203,9 @@ pub enum RuntimeObservation {
     Usage(Box<crate::domain::pipeline::ModelUsage>),
 }
 
-/// Executes one pipeline agent step. Implementations may expose the optional
-/// pipeline outcome control tool when `allowed_outcomes` is non-empty.
+/// Executes one pipeline agent step. Interactive runtimes expose Baton’s
+/// outcome control tool; deterministic runtimes may synthesize the decision.
+/// The core validates all submitted decisions before applying transitions.
 pub trait AgentRuntime: Send {
     /// Whether this runtime can resume this agent's conversation within a run.
     /// Implementations must report support explicitly; unsupported runtimes must
@@ -111,6 +292,11 @@ pub trait AgentRuntime: Send {
 
     /// Takes the structured decision reported by the last pipeline step, if any.
     fn take_decision(&mut self) -> Option<AgentDecision>;
+
+    /// Takes the Baton validator's error for the last submitted report, if any.
+    fn take_report_error(&mut self) -> Option<String> {
+        None
+    }
 
     /// Sanitized metadata only; never raw runtime diagnostics or authentication data.
     fn take_events(&mut self) -> Vec<String>;
