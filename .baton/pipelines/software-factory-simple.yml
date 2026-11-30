@@ -4,7 +4,7 @@ steps:
 - id: build
   name: Implement and verify
   agentId: factory-builder
-  includeTask: false
+  includeTask: true
   prompt: |
     Implement as much of the complete plan as possible in this invocation;
     batch related code, tests, and documentation. Report completed only when
