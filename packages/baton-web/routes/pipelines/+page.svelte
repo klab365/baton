@@ -21,9 +21,11 @@ import type { Outcome } from "../../lib/generated/Outcome";
 const outcomes: Outcome[] = [
 	"completed",
 	"approved",
+	"responded",
 	"revise",
 	"blocked",
 	"failed",
+	"rejected",
 ];
 type PipelineConfiguration = {
 	revision: string;
@@ -45,9 +47,23 @@ function open(pipeline?: Pipeline) {
 	draft = pipeline
 		? {
 				...structuredClone(pipeline),
-				steps: pipeline.steps.map((step) =>
-					step.type === "agent" ? { ...step, prompt: step.prompt ?? "" } : step,
-				),
+				steps: pipeline.steps.map((step) => {
+					const transitions =
+						step.type === "human"
+							? step.transitions.map((transition) => ({
+									...transition,
+									outcome:
+										transition.outcome === "completed"
+											? "responded"
+											: transition.outcome === "failed"
+												? "rejected"
+												: transition.outcome,
+								}))
+							: step.transitions;
+					return step.type === "agent"
+						? { ...step, prompt: step.prompt ?? "", transitions }
+						: { ...step, transitions };
+				}),
 			}
 		: { id: "", maxAttempts: 50, steps: [] };
 	expandedStepIds = new Set();
@@ -185,7 +201,7 @@ async function save(remove = false) {
               {#each step.transitions as transition, routeIndex}
                 <li class="transition-card">
                   <span class="route-number">Route {routeIndex + 1}</span>
-                  <Field label="When the outcome is" for={`outcome-${step.id}-${routeIndex}`}>{#snippet children({ describedBy, invalid })}<ResourceSelect id={`outcome-${step.id}-${routeIndex}`} bind:value={transition.outcome} items={outcomes.filter((outcome) => step.type === "human" ? ["approved", "completed", "failed"].includes(outcome) : step.type === "shell" ? ["completed", "failed"].includes(outcome) : ["completed", "blocked", "failed", "revise"].includes(outcome)).map((outcome) => ({ id: outcome, name: outcome.replaceAll("_", " ") }))} placeholder="Select an outcome" label="Outcomes" {describedBy} {invalid} disabled={busy} />{/snippet}</Field>
+                  <Field label="When the outcome is" for={`outcome-${step.id}-${routeIndex}`}>{#snippet children({ describedBy, invalid })}<ResourceSelect id={`outcome-${step.id}-${routeIndex}`} bind:value={transition.outcome} items={outcomes.filter((outcome) => step.type === "human" ? ["approved", "responded", "rejected"].includes(outcome) : step.type === "shell" ? ["completed", "failed"].includes(outcome) : ["completed", "blocked", "failed", "revise"].includes(outcome)).map((outcome) => ({ id: outcome, name: outcome.replaceAll("_", " ") }))} placeholder="Select an outcome" label="Outcomes" {describedBy} {invalid} disabled={busy} />{/snippet}</Field>
                   <div class="route-arrow" aria-hidden="true">→</div>
                   <Field label="Send the task to" for={`target-${step.id}-${routeIndex}`}>{#snippet children({ describedBy, invalid })}<ResourceSelect id={`target-${step.id}-${routeIndex}`} value={transition.to ?? "__end__"} items={[{ id: "__end__", name: "End run" }, ...(draft?.steps ?? []).map((target) => ({ id: target.id, name: target.name || target.id }))]} placeholder="Select a destination" label="Destinations" {describedBy} {invalid} disabled={busy} onValueChange={(value) => transition.to = value === "__end__" ? null : value} />{/snippet}</Field>
                   <button class="remove-route" type="button" aria-label={`Remove route ${routeIndex + 1}`} disabled={busy} onclick={() => { step.transitions = step.transitions.filter((_, i) => i !== routeIndex); }}><Trash2 size={15} /></button>

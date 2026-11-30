@@ -87,7 +87,7 @@ Every step must have at least one explicit transition. A transition with `to: nu
 ## Other step types
 
 - **Shell:** runs its configured command and routes based on its exit result. It does not call an agent or enter a Ralph loop.
-- **Human:** pauses the run. An approval uses `approved`, a written response uses `completed`, and rejection uses `failed`; each must have an explicit configured transition.
+- **Human:** pauses the run. An approval uses `approved`, a written response uses `responded`, and rejection uses `rejected`; each must have an explicit configured transition.
 
 ## Reading a run
 

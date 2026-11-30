@@ -1138,7 +1138,7 @@ pub fn execute_graph(
             run.steps[index].status = Status::WaitingHuman;
             run.status = Status::WaitingHuman;
             run.pending_actions = if step.transitions.is_empty() {
-                vec![Outcome::Approved, Outcome::Completed, Outcome::Failed]
+                vec![Outcome::Approved, Outcome::Responded, Outcome::Rejected]
             } else {
                 step.transitions.iter().map(|t| t.outcome.clone()).collect()
             };
@@ -1440,7 +1440,7 @@ pub fn execute_graph(
                     && unresolved_count.is_multiple_of(LOOP_THRESHOLD)
                 {
                     run.status = Status::WaitingHuman;
-                    run.pending_actions = vec![Outcome::Completed];
+                    run.pending_actions = vec![Outcome::Responded];
                     loop_message = Some(format!(
                         "Possible unproductive loop: step {} reported the same unresolved outcome and summary {unresolved_count} times (threshold {LOOP_THRESHOLD}). Review the attempts and worktree, then respond to continue or cancel.",
                         step.id

@@ -42,6 +42,17 @@ pub(crate) fn human_handoff(previous: Option<&str>, response: &str) -> Result<St
 }
 
 /// Validate and persist an explicit human decision before releasing the action lease.
+fn human_outcomes_match(configured: &Outcome, requested: &Outcome) -> bool {
+    configured == requested
+        || matches!(
+            (configured, requested),
+            (Outcome::Completed, Outcome::Responded | Outcome::Approved)
+                | (Outcome::Responded, Outcome::Completed | Outcome::Approved)
+                | (Outcome::Failed, Outcome::Rejected)
+                | (Outcome::Rejected, Outcome::Failed)
+        )
+}
+
 pub fn prepare_human_resume(
     id: &str,
     outcome: Outcome,
@@ -54,9 +65,13 @@ pub fn prepare_human_resume(
     }
     if !matches!(
         outcome,
-        Outcome::Approved | Outcome::Completed | Outcome::Failed
+        Outcome::Approved
+            | Outcome::Responded
+            | Outcome::Rejected
+            | Outcome::Completed
+            | Outcome::Failed
     ) {
-        return Err("Expected approved, completed, or failed human action".into());
+        return Err("Expected approved, responded, or rejected human action".into());
     }
     if response.len() > MAX_HANDOFF_BYTES {
         return Err("Response exceeds 16384 bytes".into());
@@ -82,7 +97,7 @@ pub fn prepare_human_resume(
                 .is_some_and(|message| message.starts_with("Possible unproductive loop:"))
         });
     if loop_pause {
-        if outcome != Outcome::Completed {
+        if !matches!(outcome, Outcome::Responded | Outcome::Completed) {
             return Err("Expected a response to continue the paused run".into());
         }
         let workspace = run.worktree.as_ref().ok_or("Missing isolated worktree")?;
@@ -107,19 +122,23 @@ pub fn prepare_human_resume(
     if !step.is_human() {
         return Err("Current step is not human".into());
     }
-    if !step.transitions.is_empty() {
+    let outcome = if step.transitions.is_empty() {
+        outcome
+    } else {
         let matches = step
             .transitions
             .iter()
-            .filter(|edge| edge.outcome == outcome)
-            .count();
-        if matches == 0 {
+            .filter(|edge| human_outcomes_match(&edge.outcome, &outcome))
+            .collect::<Vec<_>>();
+        if matches.is_empty() {
             return Err("No configured transition for human action".into());
         }
-        if matches > 1 {
+        if matches.len() > 1 {
             return Err("Ambiguous configured transition for human action".into());
         }
-    }
+        // Use the configured spelling so legacy snapshots and clients route identically.
+        matches[0].outcome.clone()
+    };
     let workspace = run.worktree.as_ref().ok_or("Missing isolated worktree")?;
     repository
         .worktree_manager()?

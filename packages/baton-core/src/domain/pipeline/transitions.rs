@@ -23,7 +23,10 @@ pub(crate) fn route(
     let next = transition.to.clone();
     run.current_step = next;
     if run.current_step.is_none() {
-        run.status = if matches!(outcome, Outcome::Failed | Outcome::Blocked) {
+        run.status = if matches!(
+            outcome,
+            Outcome::Failed | Outcome::Blocked | Outcome::Rejected
+        ) {
             Status::Failed
         } else {
             Status::Succeeded
