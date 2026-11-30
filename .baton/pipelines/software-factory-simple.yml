@@ -8,7 +8,7 @@ steps:
   prompt: |
     Implement as much of the complete plan as possible in this invocation;
     batch related code, tests, and documentation. Report completed only when
-    all acceptance criteria are verified. Report revise_build only after a
+    all acceptance criteria are verified. Report revise only after a
     meaningful batch when another attempt is genuinely needed, with concrete
     progress and the next substantial batch. If work remains, keep iterating and
     make a meaningful next change. Do not stop after a partial result or report
@@ -17,7 +17,7 @@ steps:
   transitions:
   - outcome: completed
     to: verify
-  - outcome: revise_build
+  - outcome: revise
     to: build
   type: agent
 
@@ -40,8 +40,8 @@ steps:
     Review the implementation against the task and report actionable findings.
     Do not modify files.
   transitions:
-  - outcome: approved
+  - outcome: completed
     to: null
-  - outcome: revise_build
+  - outcome: revise
     to: build
   type: agent
