@@ -201,13 +201,13 @@ async function cancel() {
 	{#if previousAttempt?.output}<div class="action-context"><span>FROM {previousAttempt.stepId}{previousAttempt.outcome ? ` · ${previousAttempt.outcome}` : ""}</span><Markdown value={previousAttempt.output} /></div>{/if}
 	<label for="human-response">Your response <span class="muted">(optional)</span></label>
 	<MultilineInput id="human-response" name="human-response" bind:value={responseText} disabled={actionLoading || cancelling} rows={4} placeholder="Add context for the next step" />
-	<div class="page-actions">{#each humanActions as outcome}<Button loading={actionLoading} disabled={cancelling} onclick={() => act(outcome)}>{outcome === "completed" ? "Send response" : outcome === "approved" ? "Approve" : outcome === "failed" ? "Reject" : outcome}</Button>{/each}</div>
+	<div class="page-actions">{#each humanActions as outcome}<Button loading={actionLoading} disabled={cancelling} onclick={() => act(outcome)}>{["responded", "completed"].includes(outcome) ? "Send response" : outcome === "approved" ? "Approve" : ["rejected", "failed"].includes(outcome) ? "Reject" : outcome}</Button>{/each}</div>
 </DetailPanel></div>
 {/if}
 
 {#if pipeline}
 <section class="pipeline-progress" aria-label="Configured pipeline steps">
-	<ol>{#each pipeline.steps as configured (configured.id)}{@const latest = [...attempts].reverse().find((attempt: { stepId: string }) => attempt.stepId === configured.id)}{@const current = configured.id === data.run.currentStep && ["running", "waitingHuman"].includes(data.run.status)}<li><span class="progress-name">{configured.name || configured.id}</span><span class:current class:visited={latest && ["completed", "approved"].includes(latest.outcome)} class:failed={latest?.status === "failed" || latest?.outcome === "failed"} class:blocked={latest?.outcome === "blocked"} class="progress-dot" aria-hidden="true"></span><span class="progress-status">{current ? (data.run.status === "waitingHuman" ? "Waiting for you" : "Current") : latest ? (latest.outcome ?? latest.status) : "Not visited"}</span></li>{/each}</ol>
+	<ol>{#each pipeline.steps as configured (configured.id)}{@const latest = [...attempts].reverse().find((attempt: { stepId: string }) => attempt.stepId === configured.id)}{@const current = configured.id === data.run.currentStep && ["running", "waitingHuman"].includes(data.run.status)}<li><span class="progress-name">{configured.name || configured.id}</span><span class:current class:visited={latest && ["completed", "approved", "responded"].includes(latest.outcome)} class:failed={latest?.status === "failed" || latest?.outcome === "failed" || latest?.outcome === "rejected"} class:blocked={latest?.outcome === "blocked"} class="progress-dot" aria-hidden="true"></span><span class="progress-status">{current ? (data.run.status === "waitingHuman" ? "Waiting for you" : "Current") : latest ? (latest.outcome ?? latest.status) : "Not visited"}</span></li>{/each}</ol>
 </section>
 {/if}
 
