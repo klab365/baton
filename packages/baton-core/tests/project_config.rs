@@ -161,6 +161,18 @@ fn outcomes_are_restricted_by_step_type() {
             .unwrap_err()
             .contains("outcome is not valid for this step type")
     );
+
+    value["pipelines"][0]["steps"][0]["type"] = serde_json::json!("human");
+    value["pipelines"][0]["steps"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("agentId");
+    value["pipelines"][0]["steps"][0]["transitions"] = serde_json::json!([
+        {"outcome":"approved", "to":null},
+        {"outcome":"responded", "to":null},
+        {"outcome":"rejected", "to":null}
+    ]);
+    assert!(parse_config(&value.to_string()).is_ok());
 }
 
 #[test]

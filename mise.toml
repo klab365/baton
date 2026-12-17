@@ -53,8 +53,8 @@ description = "Generate TypeScript DTO types from Rust"
 run = "cargo run -p baton-server --bin generate-types"
 
 [tasks.check-generated-types]
-description = "Check committed TypeScript DTO types match Rust"
-run = "cargo run -p baton-server --bin generate-types && git diff --exit-code -- packages/baton-web/lib/generated"
+description = "Check generated TypeScript DTO types match Rust"
+run = "tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' EXIT && cp -R packages/baton-web/lib/generated/. \"$tmp\"/ && cargo run -p baton-server --bin generate-types && diff -qr \"$tmp\" packages/baton-web/lib/generated"
 
 [tasks.check]
 description = "Run generated-type, Svelte, and TypeScript checks"

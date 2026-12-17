@@ -101,9 +101,11 @@ pub enum Outcome {
     Progress,
     Completed,
     Approved,
+    Responded,
     Revise,
     Blocked,
     Failed,
+    Rejected,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
@@ -307,9 +309,11 @@ impl From<domain::Outcome> for Outcome {
             domain::Outcome::Progress => Self::Progress,
             domain::Outcome::Completed => Self::Completed,
             domain::Outcome::Approved => Self::Approved,
+            domain::Outcome::Responded => Self::Responded,
             domain::Outcome::Revise => Self::Revise,
             domain::Outcome::Blocked => Self::Blocked,
             domain::Outcome::Failed => Self::Failed,
+            domain::Outcome::Rejected => Self::Rejected,
         }
     }
 }
@@ -320,9 +324,11 @@ impl From<Outcome> for domain::Outcome {
             Outcome::Progress => Self::Progress,
             Outcome::Completed => Self::Completed,
             Outcome::Approved => Self::Approved,
+            Outcome::Responded => Self::Responded,
             Outcome::Revise => Self::Revise,
             Outcome::Blocked => Self::Blocked,
             Outcome::Failed => Self::Failed,
+            Outcome::Rejected => Self::Rejected,
         }
     }
 }

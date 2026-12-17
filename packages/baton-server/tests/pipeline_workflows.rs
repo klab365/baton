@@ -941,7 +941,7 @@ fn planning_blocker_human_response_returns_to_plan_with_both_contexts() {
     let mut graph = config();
     graph.pipelines[0].steps = vec![
         serde_json::from_value(serde_json::json!({"id":"plan","name":"Plan","type":"agent","agentId":"writer","transitions":[{"outcome":"blocked","to":"plan-help"},{"outcome":"completed","to":null}]})).unwrap(),
-        serde_json::from_value(serde_json::json!({"id":"plan-help","name":"Clarify plan","type":"human","transitions":[{"outcome":"completed","to":"plan"}]})).unwrap(),
+        serde_json::from_value(serde_json::json!({"id":"plan-help","name":"Clarify plan","type":"human","transitions":[{"outcome":"responded","to":"plan"}]})).unwrap(),
     ];
     let repository = fixture.repo();
     let waiting = start_pipeline(
@@ -974,7 +974,7 @@ fn planning_blocker_human_response_returns_to_plan_with_both_contexts() {
     let mut runtime = Script::new(&[r#"{"outcome":"completed","output":"Revised plan"}"#]);
     let resumed = resume_human(
         "planning-blocked",
-        Outcome::Completed,
+        Outcome::Responded,
         "Use acceptance criteria A",
         &mut runtime,
         &repository,
@@ -986,6 +986,7 @@ fn planning_blocker_human_response_returns_to_plan_with_both_contexts() {
         .iter()
         .find(|step| step.step_id == "plan-help")
         .unwrap();
+    assert_eq!(selected.outcome, Some(Outcome::Responded));
     assert_eq!(
         selected
             .selected_transition
@@ -3048,9 +3049,15 @@ fn invalid_graphs_are_rejected_before_allocating_a_worktree() {
 #[test]
 fn rejection_is_terminal_and_wait_cannot_resume_in_a_different_worktree() {
     let fixture = Fixture::new();
+    let mut cfg = config();
+    for transition in &mut cfg.pipelines[0].steps[3].transitions {
+        if transition.outcome == Outcome::Failed {
+            transition.outcome = Outcome::Rejected;
+        }
+    }
     let mut runtime = Script::new(&["plan", "build", APPROVED]);
     let waiting = start_pipeline(
-        &config(),
+        &cfg,
         "draft",
         "task",
         "reject",
@@ -3067,14 +3074,14 @@ fn rejection_is_terminal_and_wait_cannot_resume_in_a_different_worktree() {
     repo.save(&waiting).unwrap();
     let rejected = resume_human(
         "reject",
-        Outcome::Failed,
+        Outcome::Rejected,
         "Needs manual work",
         &mut runtime,
         &repo,
     )
     .unwrap();
     assert_eq!(rejected.status, Status::Failed);
-    assert_eq!(rejected.steps[3].outcome, Some(Outcome::Failed));
+    assert_eq!(rejected.steps[3].outcome, Some(Outcome::Rejected));
     assert_eq!(runtime.directories.len(), 3);
 }
 
