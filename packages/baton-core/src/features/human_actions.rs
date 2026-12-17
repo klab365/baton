@@ -125,11 +125,19 @@ pub fn prepare_human_resume(
     let outcome = if step.transitions.is_empty() {
         outcome
     } else {
-        let matches = step
+        let exact_matches = step
             .transitions
             .iter()
-            .filter(|edge| human_outcomes_match(&edge.outcome, &outcome))
+            .filter(|edge| edge.outcome == outcome)
             .collect::<Vec<_>>();
+        let matches = if exact_matches.is_empty() {
+            step.transitions
+                .iter()
+                .filter(|edge| human_outcomes_match(&edge.outcome, &outcome))
+                .collect::<Vec<_>>()
+        } else {
+            exact_matches
+        };
         if matches.is_empty() {
             return Err("No configured transition for human action".into());
         }
