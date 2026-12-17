@@ -46,8 +46,8 @@ fn human_outcomes_match(configured: &Outcome, requested: &Outcome) -> bool {
     configured == requested
         || matches!(
             (configured, requested),
-            (Outcome::Completed, Outcome::Responded | Outcome::Approved)
-                | (Outcome::Responded, Outcome::Completed | Outcome::Approved)
+            (Outcome::Completed, Outcome::Responded)
+                | (Outcome::Responded, Outcome::Completed)
                 | (Outcome::Failed, Outcome::Rejected)
                 | (Outcome::Rejected, Outcome::Failed)
         )
