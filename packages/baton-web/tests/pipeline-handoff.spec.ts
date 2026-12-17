@@ -1,5 +1,64 @@
 import { expect, test } from "@playwright/test";
 
+test("pipeline editor displays configured transition destinations", async ({
+	page,
+}) => {
+	await page.route("**/api/**", async (route) => {
+		const path = new URL(route.request().url()).pathname;
+		if (path === "/api/project")
+			return route.fulfill({
+				json: {
+					status: "ready",
+					name: "Test",
+					config: { pipelines: [{ id: "factory" }] },
+				},
+			});
+		if (path === "/api/pipelines" && route.request().method() === "GET")
+			return route.fulfill({
+				json: {
+					revision: "rev",
+					agents: [],
+					pipelines: [
+						{
+							id: "factory",
+							steps: [
+								{
+									id: "build",
+									name: "Build",
+									type: "shell",
+									command: "build",
+									transitions: [
+										{ outcome: "completed", to: "review" },
+										{ outcome: "failed", to: null },
+									],
+								},
+								{
+									id: "review",
+									name: "Review",
+									type: "human",
+									transitions: [{ outcome: "rejected", to: "build" }],
+								},
+							],
+						},
+					],
+				},
+			});
+		return route.fulfill({ json: {} });
+	});
+
+	await page.goto("/pipelines");
+	await page.getByRole("button", { name: /factory/ }).click();
+	await expect(
+		page.getByRole("img", { name: "Pipeline transition flowchart" }),
+	).toHaveCount(0);
+	const buildRoutes = page.getByRole("list", { name: "Routes from Build" });
+	await expect(buildRoutes).toContainText(/completed\s*Next: Review/);
+	await expect(buildRoutes).toContainText(/failed\s*Next: End run/);
+	await expect(
+		page.getByRole("list", { name: "Routes from Review" }),
+	).toContainText(/rejected\s*Next: Build/);
+});
+
 test("pipeline editor migrates legacy human outcomes when saving", async ({
 	page,
 }) => {
