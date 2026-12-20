@@ -615,7 +615,7 @@ pre {
 	}
 	.primary-nav {
 		display: flex;
-		overflow-x: auto;
+		flex-wrap: wrap;
 		margin: 0;
 	}
 	.primary-nav a,
