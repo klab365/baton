@@ -1,0 +1,56 @@
+---
+id: ui-inspection
+maxAttempts: 8
+steps:
+- id: inspect-and-fix
+  name: Inspect and improve the UI
+  type: agent
+  agentId: ui-inspector
+  includeTask: true
+  prompt: |
+    - Start the demo with `mise run dev`; inspect the real backend in Chromium
+      with Playwright. Verify the server belongs to this worktree.
+    - Use disposable data; avoid real credentials, destructive actions, and
+      disturbing existing servers. Clean up your processes and temporary files.
+    - Visit main screens at desktop and narrow widths. Exercise key interactions,
+      keyboard navigation, and loading and error states where feasible.
+    - Capture and inspect screenshots. Record visual, usability, accessibility,
+      and functional defects with page, reproduction, expected and actual
+      behavior, and evidence. Avoid subjective redesigns.
+    - Fix findings, add focused regression tests where practical, run relevant
+      checks, and revisit affected screens with fresh screenshots.
+    - Report coverage, findings, fixes, checks, and remaining issues. If there
+      are no defects, report evidence instead of inventing changes.
+    - Report blocked with the reason if inspection or verification is not
+      possible; never claim success without inspecting and rechecking the UI.
+  transitions:
+  - outcome: completed
+    to: review
+  - outcome: blocked
+    to: help
+
+- id: review
+  name: Review changes
+  type: agent
+  agentId: factory-reviewer
+  includeTask: true
+  prompt: |
+    - Review the handoff and changes for correctness, regressions,
+      accessibility, and test coverage; assess evidence if nothing changed.
+    - Do not modify files. Return actionable findings or report a blocker.
+  transitions:
+  - outcome: completed
+    to: null
+  - outcome: revise
+    to: inspect-and-fix
+  - outcome: blocked
+    to: help
+
+- id: help
+  name: Resolve inspection blocker
+  type: human
+  transitions:
+  - outcome: completed
+    to: inspect-and-fix
+  - outcome: failed
+    to: null
