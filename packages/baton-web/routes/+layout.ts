@@ -3,8 +3,16 @@ import type { LayoutLoad } from "./$types";
 export const ssr = false;
 
 export const load: LayoutLoad = async ({ fetch }) => {
-	const response = await fetch("/api/project");
-	if (!response.ok) throw new Error("Could not connect to the Baton backend.");
+	let response: Response;
+	try {
+		response = await fetch("/api/project");
+		if (!response.ok) throw new Error("Could not load project.");
+	} catch {
+		return { project: { status: "unavailable" }, version: null };
+	}
+	const project = await response
+		.json()
+		.catch(() => ({ status: "unavailable" }));
 	let version: string | null = null;
 	try {
 		const versionResponse = await fetch("/api/version");
@@ -22,5 +30,5 @@ export const load: LayoutLoad = async ({ fetch }) => {
 	} catch {
 		// A version lookup failure must not prevent the project from opening.
 	}
-	return { project: await response.json(), version };
+	return { project, version };
 };

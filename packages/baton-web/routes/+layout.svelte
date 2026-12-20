@@ -53,7 +53,13 @@ const navigation = [
 	<meta name="description" content="Baton orchestrates AI agents." />
 </svelte:head>
 
-{#if data.project.status === "missing"}
+{#if data.project.status === "unavailable"}
+	<main class="setup">
+		<h1>Could not load project</h1>
+		<StatusMessage tone="error">Could not connect to the Baton backend. Check your connection and try again.</StatusMessage>
+		<p><Button onclick={() => location.reload()}>Try again</Button></p>
+	</main>
+{:else if data.project.status === "missing"}
 	<main class="setup">
 		<p class="eyebrow">Set up Baton{data.version ? ` · v${data.version}` : ""}</p>
 		<h1>{data.project.name}</h1>
