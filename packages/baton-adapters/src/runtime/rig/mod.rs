@@ -50,6 +50,84 @@ use std::{
 
 const MAX_RESTORED_CONTEXT_BYTES: usize = 4 * 1024 * 1024;
 
+fn file_tools(
+    root: rig_tools::workspace::Root,
+) -> (rig_tools::Read, rig_tools::Write, rig_tools::Edit) {
+    let seen = rig_tools::Seen::default();
+    (
+        rig_tools::Read {
+            root: root.clone(),
+            seen: seen.clone(),
+        },
+        rig_tools::Write {
+            root: root.clone(),
+            seen: seen.clone(),
+        },
+        rig_tools::Edit { root, seen },
+    )
+}
+
+#[cfg(test)]
+mod file_tool_tests {
+    use super::*;
+    use rig::tool::{Tool, ToolContext};
+
+    #[tokio::test]
+    async fn read_write_and_edit_share_seen_files_and_remain_confined() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("worktree");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file.txt"), "before").unwrap();
+        let (read, write, edit) = file_tools(rig_tools::workspace::Root {
+            base: Some(root.clone()),
+            confine: true,
+            ..Default::default()
+        });
+        assert!(
+            write
+                .call(
+                    &mut ToolContext::new(),
+                    rig_tools::WriteArgs::new("file.txt", "after")
+                )
+                .await
+                .is_err()
+        );
+        read.call(
+            &mut ToolContext::new(),
+            rig_tools::ReadArgs::new("file.txt"),
+        )
+        .await
+        .unwrap();
+        write
+            .call(
+                &mut ToolContext::new(),
+                rig_tools::WriteArgs::new("file.txt", "after"),
+            )
+            .await
+            .unwrap();
+        edit.call(
+            &mut ToolContext::new(),
+            rig_tools::EditArgs::new("file.txt", [rig_tools::Replacement::new("after", "edited")]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("file.txt")).unwrap(),
+            "edited"
+        );
+        assert!(
+            write
+                .call(
+                    &mut ToolContext::new(),
+                    rig_tools::WriteArgs::new("../outside.txt", "no")
+                )
+                .await
+                .is_err()
+        );
+        assert!(!dir.path().join("outside.txt").exists());
+    }
+}
+
 pub(super) fn push_activity(entries: &mut Vec<String>, content: String) {
     const MAX_ENTRIES: usize = 128;
     const MAX_BYTES: usize = 64 * 1024;
@@ -484,8 +562,9 @@ impl RigRuntime {
             handler
         } else {
             if is_copilot_provider(&model_config.provider) {
-                use rig::providers::copilot::auth::{
-                    AuthSource, Authenticator, DeviceCodeHandler, FileTokenStore,
+                use rig::providers::{
+                    auth::{DeviceCodeHandler, FileTokenStore},
+                    copilot::auth::{AuthSource, Authenticator},
                 };
                 let directory = copilot_session_directory(
                     runtime_credential.as_ref(),
@@ -524,8 +603,9 @@ impl RigRuntime {
                     ErasedHandler::new(signed_in)
                 }
             } else if model_config.provider == "chatgpt" {
-                use rig::providers::chatgpt::auth::{
-                    AuthSource, Authenticator, DeviceCodeHandler, FileTokenStore,
+                use rig::providers::{
+                    auth::{DeviceCodeHandler, FileTokenStore},
+                    chatgpt::auth::{AuthSource, Authenticator},
                 };
                 let (metadata, _) = runtime_credential
                     .as_ref()
@@ -688,6 +768,11 @@ impl RigRuntime {
                 rig_basics::compaction::CompactionPlugin,
                 StepPlugin,
             ));
+        let (read_tool, write_tool, edit_tool) = file_tools(rig_tools::workspace::Root {
+            workspace: workspace.clone(),
+            base: Some(root.clone()),
+            confine: true,
+        });
         let decision = Arc::new(Mutex::new(None));
         let report_error = Arc::new(Mutex::new(None));
         let handoff_history = Arc::new(Mutex::new(agent_context.structured_history.to_vec()));
@@ -695,27 +780,26 @@ impl RigRuntime {
         app.add_tool(GetHandoff::new(handoff_history));
         if baton_agent.allows_tool("read") {
             registered_tools.push("read");
-            app.add_tool(rig_tools::Read {
-                workspace: workspace.clone(),
-                base: Some(root.clone()),
-                confine: true,
-                seen: Default::default(),
-            });
+            app.add_tool(read_tool);
         }
         if baton_agent.allows_tool("list") {
             registered_tools.push("list");
             app.add_tool(rig_tools::List {
-                workspace: workspace.clone(),
-                base: Some(root.clone()),
-                confine: true,
+                root: rig_tools::workspace::Root {
+                    workspace: workspace.clone(),
+                    base: Some(root.clone()),
+                    confine: true,
+                },
             });
         }
         if baton_agent.allows_tool("search") {
             registered_tools.push("search");
             app.add_tool(rig_tools::Search {
-                workspace: workspace.clone(),
-                base: Some(root.clone()),
-                confine: true,
+                root: rig_tools::workspace::Root {
+                    workspace: workspace.clone(),
+                    base: Some(root.clone()),
+                    confine: true,
+                },
             });
         }
         if baton_agent.allows_tool("shell") {
@@ -729,21 +813,11 @@ impl RigRuntime {
         }
         if baton_agent.allows_tool("write") {
             registered_tools.push("write");
-            app.add_tool(rig_tools::Write {
-                workspace: workspace.clone(),
-                base: Some(root.clone()),
-                confine: true,
-                seen: Default::default(),
-            });
+            app.add_tool(write_tool);
         }
         if baton_agent.allows_tool("edit") {
             registered_tools.push("edit");
-            app.add_tool(rig_tools::Edit {
-                workspace: workspace.clone(),
-                base: Some(root.clone()),
-                confine: true,
-                seen: Default::default(),
-            });
+            app.add_tool(edit_tool);
         }
         registered_tools.push("report_outcome");
         app.add_tool(ReportOutcome::with_report_error(
@@ -826,7 +900,7 @@ impl RigRuntime {
             SystemPrompt(preamble),
             connection,
             WorkDir(root),
-            ToolAccess::All,
+            ToolAccess::all(),
         ));
         apply_configured_reasoning(world, entity, reasoning);
         app.world_mut()

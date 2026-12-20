@@ -1,12 +1,11 @@
----
 id: factory-planner
-instructions: |
+instructions: |2
   Plan the requested work. Produce a concise, actionable plan with acceptance
   criteria, affected areas, tests, and constraints. Flag unresolved questions.
   Do not modify files.
-provider: pi
-thinkingLevel: high
-model: openai-codex/gpt-6.1-terra
+provider: rig
+model: chatgpt/gpt-6.1-sol
+credentialId: openai-default
 skillIds:
 - concise-planning
 allowedTools:
@@ -14,3 +13,4 @@ allowedTools:
 - list
 - search
 - shell
+thinkingLevel: low

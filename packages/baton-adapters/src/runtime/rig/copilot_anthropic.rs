@@ -65,10 +65,10 @@ fn adapter(
         .ok()
         .and_then(|entry| entry.spec.max_output_tokens)
         .map_or(8192, |limit| u64::from(limit).clamp(1, 8192));
-    let wire = AnthropicConfig::with_key(&dialect, key)
+    let mut wire = AnthropicConfig::with_key(&dialect, key)
         .with_base_url(base)
-        .completion(model)
-        .with_default_max_tokens(max_tokens);
+        .completion(model);
+    wire.default_max_tokens = Some(max_tokens);
     ModelAdapter::new(
         format!("copilot/{model}"),
         rig::driver::Model::new(wire, http),
@@ -284,8 +284,9 @@ mod tests {
         use rig::{
             completion::{CompletionRequest, ToolDefinition},
             effect::{Answered, EffectId, EffectKind},
-            providers::copilot::auth::{
-                AuthSource, Authenticator, DeviceCodeHandler, FileTokenStore,
+            providers::{
+                auth::{DeviceCodeHandler, FileTokenStore},
+                copilot::auth::{AuthSource, Authenticator},
             },
             serve::{Dispatch, ErasedHandler},
         };
@@ -339,8 +340,9 @@ mod tests {
         use rig::{
             completion::{CompletionRequest, ToolDefinition},
             effect::{Answered, EffectId, EffectKind},
-            providers::copilot::auth::{
-                AuthSource, Authenticator, DeviceCodeHandler, FileTokenStore,
+            providers::{
+                auth::{DeviceCodeHandler, FileTokenStore},
+                copilot::auth::{AuthSource, Authenticator},
             },
             serve::{Dispatch, ErasedHandler},
         };

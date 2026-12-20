@@ -61,8 +61,9 @@ impl CredentialConnectionTester for LocalConnectionTester {
                 .await
             }
             "chatgpt_session" => {
-                use rig::providers::chatgpt::auth::{
-                    AuthSource, Authenticator, DeviceCodeHandler, FileTokenStore,
+                use rig::providers::{
+                    auth::{DeviceCodeHandler, FileTokenStore},
+                    chatgpt::auth::{AuthSource, Authenticator},
                 };
                 credential.validate().map_err(|_| "Invalid credential ID")?;
                 let directory = self.auth_root.join("auth").join(&credential.id);

@@ -1,13 +1,12 @@
----
 id: factory-reviewer
-instructions: |
+instructions: |2
   Independently review the actual Git diff and relevant code for correctness,
   regressions, security, and test coverage. Use shell only for read-only
   inspection; do not run tests or modify files. Report actionable findings with
   file locations and evidence.
-provider: pi
-thinkingLevel: high
-model: openai-codex/gpt-6.1-terra
+provider: rig
+model: chatgpt/gpt-6.1-sol
+credentialId: openai-default
 skillIds:
 - code-review-excellence
 - rust
@@ -16,3 +15,4 @@ allowedTools:
 - list
 - search
 - shell
+thinkingLevel: medium

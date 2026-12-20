@@ -60,8 +60,9 @@ impl RigCredentialModelCatalog {
         }
         let http = rig::http_client::ReqwestClient::default();
         let (context, url) = if provider == "copilot" {
-            use rig::providers::copilot::auth::{
-                AuthSource, Authenticator, DeviceCodeHandler, FileTokenStore,
+            use rig::providers::{
+                auth::{DeviceCodeHandler, FileTokenStore},
+                copilot::auth::{AuthSource, Authenticator},
             };
             let auth = Authenticator::new(
                 AuthSource::OAuth,
@@ -81,8 +82,9 @@ impl RigCredentialModelCatalog {
             )?;
             (context, url)
         } else {
-            use rig::providers::chatgpt::auth::{
-                AuthSource, Authenticator, DeviceCodeHandler, FileTokenStore,
+            use rig::providers::{
+                auth::{DeviceCodeHandler, FileTokenStore},
+                chatgpt::auth::{AuthSource, Authenticator},
             };
             let auth = Authenticator::new(
                 AuthSource::OAuth,

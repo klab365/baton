@@ -1,5 +1,6 @@
 <script lang="ts">
 import { invalidateAll } from "$app/navigation";
+import { onDestroy } from "svelte";
 import Plus from "@lucide/svelte/icons/plus";
 import Trash2 from "@lucide/svelte/icons/trash-2";
 import AssignedResources from "../../components/AssignedResources.svelte";
@@ -46,13 +47,15 @@ let editing = $state(false);
 let busy = $state(false);
 let error = $state("");
 let message = $state("");
+let messageTimer: ReturnType<typeof setTimeout> | undefined;
+onDestroy(() => clearTimeout(messageTimer));
 let deleting = $state(false);
 let models = $state<ModelOption[]>([]);
 let modelsLoading = $state(false);
 let modelsError = $state("");
 
 function open(agent?: Agent) {
-	if (!config) return;
+	if (!config || busy) return;
 	draft = agent
 		? {
 				...structuredClone(agent),
@@ -120,6 +123,7 @@ async function save(remove = false) {
 	busy = true;
 	error = "";
 	message = "";
+	clearTimeout(messageTimer);
 	try {
 		const response = await fetch(
 			`/api/agents${editing ? `/${encodeURIComponent(draft.id)}` : ""}`,
@@ -133,10 +137,17 @@ async function save(remove = false) {
 			const body = await response.json();
 			throw new Error(body.error ?? "Could not save agent.");
 		}
-		draft = null;
+		if (remove) draft = null;
 		deleting = false;
 		await invalidateAll();
+		if (!remove) {
+			editing = true;
+			revision = config?.revision ?? revision;
+		}
 		message = remove ? "Agent deleted." : "Agent saved.";
+		messageTimer = setTimeout(() => {
+			message = "";
+		}, 3000);
 	} catch (cause) {
 		error = cause instanceof Error ? cause.message : "Could not save agent.";
 	} finally {
@@ -158,7 +169,7 @@ async function save(remove = false) {
 		<aside aria-label="Agent library" class="agent-list">
 			<div class="list-heading"><strong>Your agents</strong><span>{config.agents.length}</span></div>
 			{#each config.agents as agent (agent.id)}
-				<button class:selected={draft?.id === agent.id} class="agent-item" onclick={() => open(agent)}><span><strong>{agent.id}</strong><small>{agent.model || "No model selected"}</small></span></button>
+				<button class:selected={draft?.id === agent.id} class="agent-item" disabled={busy} onclick={() => open(agent)}><span><strong>{agent.id}</strong><small>{agent.model || "No model selected"}</small></span></button>
 			{:else}<p class="muted">No agents yet. Create a reusable role for your pipelines.</p>{/each}
 		</aside>
 		<section class="agent-editor">
@@ -193,5 +204,5 @@ async function save(remove = false) {
 {/if}
 
 <style>
-	.agents-layout { display:grid; grid-template-columns:15rem minmax(0,1fr); min-height:calc(100vh - 12rem); border:1px solid #303137; border-radius:.7rem; background:#1b1c20; overflow:hidden; box-shadow:0 12px 30px #0002; }.agent-list { padding:1rem; background:#16171b; border-right:1px solid #303137; }.list-heading { display:flex; justify-content:space-between; margin-bottom:.8rem; }.list-heading span { background:#28344f; border-radius:999px; padding:.1rem .45rem; color:#aac2ff; font-size:.8rem; }.agent-item { display:flex; gap:.65rem; width:100%; padding:.7rem; border:1px solid transparent; border-radius:.5rem; background:transparent; text-align:left; color:#dedee2; cursor:pointer; }.agent-item:hover,.agent-item.selected { border-color:#3c4a68; background:#242a38; }.agent-item span { min-width:0; }.agent-item strong,.agent-item small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.agent-item small { color:#92939b; font-size:.75rem; }.agent-editor { padding:1.5rem; }.editor-header { display:flex; align-items:start; justify-content:space-between; gap:1rem; margin-bottom:1.5rem; }.editor-header h2 { margin:.2rem 0 0; }.form-section { margin-top:1.5rem; padding-top:1.25rem; border-top:1px solid #303137; }.editor-header + .form-section { margin-top:0; }.form-section > header { margin-bottom:1rem; }.form-section h3 { margin:.15rem 0 0; color:#e8e8eb; font-size:.95rem; }.form-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem; }.agent-id-field { grid-column:1/-1; }.form-grid :global(.field) { display:grid; grid-template-rows:auto 2.6rem auto; margin:0; }.form-grid :global(.field-hint) { margin:.3rem 0; }.references .muted { font-size:.85rem; }.delete-row { display:flex; justify-content:flex-end; margin-top:1.5rem; padding-top:1rem; border-top:1px solid #303137; } @media (max-width:720px) { .agents-layout { min-height:0; } .agents-layout,.form-grid { grid-template-columns:1fr; }.form-grid :global(.field) { grid-template-rows:auto auto auto; }.agent-list { border-right:0; border-bottom:1px solid #303137; }.editor-header { flex-direction:column; } }
+	.agents-layout { display:grid; grid-template-columns:15rem minmax(0,1fr); min-height:calc(100vh - 12rem); border:1px solid #303137; border-radius:.7rem; background:#1b1c20; overflow:hidden; box-shadow:0 12px 30px #0002; }.agent-list { padding:1rem; background:#16171b; border-right:1px solid #303137; }.list-heading { display:flex; justify-content:space-between; margin-bottom:.8rem; }.list-heading span { background:#28344f; border-radius:999px; padding:.1rem .45rem; color:#aac2ff; font-size:.8rem; }.agent-item { display:flex; gap:.65rem; width:100%; padding:.7rem; border:1px solid transparent; border-radius:.5rem; background:transparent; text-align:left; color:#dedee2; cursor:pointer; }.agent-item:hover,.agent-item.selected { border-color:#3c4a68; background:#242a38; }.agent-item span { min-width:0; }.agent-item strong,.agent-item small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.agent-item small { color:#92939b; font-size:.75rem; }.agent-editor { padding:1.5rem; }.editor-header { display:flex; align-items:start; justify-content:space-between; gap:1rem; margin-bottom:1.5rem; }.editor-header h2 { margin:.2rem 0 0; }.form-section { margin-top:1.5rem; padding-top:1.25rem; border-top:1px solid #303137; }.editor-header + .form-section { margin-top:0; }.form-section > header { margin-bottom:1rem; }.form-section h3 { margin:.15rem 0 0; color:#e8e8eb; font-size:.95rem; }.form-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem; }.agent-id-field { grid-column:1/-1; }.form-grid :global(.field) { display:grid; grid-template-rows:auto auto auto; align-content:start; margin:0; }.form-grid :global(.field-hint) { margin:.3rem 0; }.references .muted { font-size:.85rem; }.delete-row { display:flex; justify-content:flex-end; margin-top:1.5rem; padding-top:1rem; border-top:1px solid #303137; } @media (max-width:720px) { .agents-layout { min-height:0; } .agents-layout,.form-grid { grid-template-columns:1fr; }.form-grid :global(.field) { grid-template-rows:auto auto auto; }.agent-list { border-right:0; border-bottom:1px solid #303137; }.editor-header { flex-direction:column; } }
 </style>
