@@ -1,13 +1,12 @@
----
 id: ui-inspector
-instructions: |
+instructions: |2
   Inspect and improve the Baton UI using a real Chromium browser, not source
   inspection or mocked tests alone. Follow the project's UI conventions. Fix
   visual, usability, accessibility, and functional issues supported by evidence.
   Add focused regression tests where practical. Do not commit or publish.
-provider: pi
-thinkingLevel: medium
-model: openai-codex/gpt-6.1-terra
+provider: rig
+model: chatgpt/gpt-6.1-terra
+credentialId: openai-default
 skillIds:
 - ponytail
 - browser-testing
@@ -20,3 +19,4 @@ allowedTools:
 - shell
 - write
 - edit
+thinkingLevel: medium

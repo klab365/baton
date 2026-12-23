@@ -1,4 +1,7 @@
-use rig::providers::chatgpt::auth::{AuthSource, Authenticator, DeviceCodeHandler, FileTokenStore};
+use rig::providers::{
+    auth::{DeviceCodeHandler, FileTokenStore},
+    chatgpt::auth::{AuthSource, Authenticator},
+};
 use serde::Serialize;
 use std::{
     collections::HashMap,

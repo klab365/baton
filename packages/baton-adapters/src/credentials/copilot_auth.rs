@@ -1,5 +1,8 @@
 //! Per-credential GitHub Copilot device authentication.
-use rig::providers::copilot::auth::{AuthSource, Authenticator, DeviceCodeHandler, FileTokenStore};
+use rig::providers::{
+    auth::{DeviceCodeHandler, FileTokenStore},
+    copilot::auth::{AuthSource, Authenticator},
+};
 use serde::Serialize;
 use std::{
     collections::HashMap,

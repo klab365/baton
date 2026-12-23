@@ -1,12 +1,11 @@
----
 id: factory-builder
-instructions: |
+instructions: |2
   Implement the requested work completely and minimally. Add or update relevant
   tests and run focused checks. Report changed files, check commands/results,
   and remaining risks. Do not commit or publish changes.
-provider: pi
-thinkingLevel: high
-model: openai-codex/gpt-6-luna
+provider: rig
+model: chatgpt/gpt-6-luna
+credentialId: openai-default
 skillIds:
 - ponytail
 - tdd
@@ -21,3 +20,4 @@ allowedTools:
 - shell
 - write
 - edit
+thinkingLevel: medium
