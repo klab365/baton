@@ -6,7 +6,10 @@ use crate::{
     domain::project::{Agent, Outcome, PipelineStep, ProjectConfig},
     ports::{
         runs::{RunActionLease, RunRepository},
-        runtime::{AgentDecision, AgentRuntime, MAX_HANDOFF_BYTES},
+        runtime::{
+            AgentDecision, AgentRuntime, MAX_HANDOFF_BYTES, RuntimeError, RuntimeObservation,
+            TurnReport, TurnRequest, TurnResult, TurnSession,
+        },
     },
 };
 use std::time::Instant;
@@ -17,8 +20,8 @@ const MAX_RALPH_ITERATIONS: usize = 100;
 fn run_ralph_loop(
     input: &str,
     max_iterations: usize,
-    mut execute: impl FnMut(&str) -> Result<(String, Option<AgentDecision>), String>,
-) -> Result<(String, Option<AgentDecision>), String> {
+    mut execute: impl FnMut(&str) -> Result<(String, TurnReport), String>,
+) -> Result<(String, TurnReport), String> {
     let mut previous_output: Option<String> = None;
     for _ in 0..max_iterations {
         let iteration_input = if let Some(previous) = &previous_output {
@@ -28,12 +31,9 @@ fn run_ralph_loop(
         } else {
             input.to_owned()
         };
-        let (output, decision) = execute(&iteration_input)?;
-        if decision
-            .as_ref()
-            .is_none_or(|decision| decision.loop_complete)
-        {
-            return Ok((output, decision));
+        let (output, report) = execute(&iteration_input)?;
+        if !matches!(&report, TurnReport::Reported(decision) if !decision.loop_complete) {
+            return Ok((output, report));
         }
         previous_output = Some(output);
     }
@@ -47,6 +47,14 @@ struct CancellableRuntime<'a, R: ?Sized> {
     cancelled: &'a (dyn Fn() -> bool + Sync),
 }
 impl<R: AgentRuntime + ?Sized> AgentRuntime for CancellableRuntime<'_, R> {
+    fn run_turn(
+        &mut self,
+        request: TurnRequest<'_>,
+        _cancelled: &dyn Fn() -> bool,
+        observer: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+    ) -> Result<TurnResult, RuntimeError> {
+        self.runtime.run_turn(request, self.cancelled, observer)
+    }
     fn set_run_id(&mut self, run_id: &str) -> Result<(), String> {
         self.runtime.set_run_id(run_id)
     }
@@ -1237,7 +1245,11 @@ pub fn execute_graph(
             attempt.agent_id == agent.id && attempt.attempt > 0 && attempt.output.is_some()
         });
         let history_unavailable = history_required && !runtime.supports_session_resumption(agent);
-        runtime.set_history_required(history_required);
+        let session = if history_required {
+            TurnSession::ResumeRequired
+        } else {
+            TurnSession::ResumeIfAvailable
+        };
         runtime.set_structured_handoff_history(
             run.steps
                 .iter()
@@ -1265,7 +1277,6 @@ pub fn execute_graph(
         };
         let usage = std::cell::RefCell::new(None);
         let completed_iteration_usage = std::cell::RefCell::new(None);
-        let report_error = std::cell::RefCell::new(None);
         let result = if history_unavailable {
             Err("Runtime does not support resuming this agent's session".to_owned())
         } else {
@@ -1278,8 +1289,10 @@ pub fn execute_graph(
                 }
                 let max_iterations = step.max_attempts.unwrap_or(MAX_RALPH_ITERATIONS as u32);
                 let mut iteration = 0;
-                let loop_result =
-                    run_ralph_loop(&runtime_input, max_iterations as usize, |iteration_input| {
+                let loop_result = run_ralph_loop(
+                    &runtime_input,
+                    max_iterations as usize,
+                    |iteration_input| {
                         iteration += 1;
                         if cancelled() {
                             return Err("Run cancelled".into());
@@ -1329,15 +1342,22 @@ pub fn execute_graph(
                                 content: format!("Ralph loop {iteration}/{max_iterations}"),
                             },
                         ))?;
-                        let output = guarded.execute_pipeline_step_observing(
-                            &worktree_path,
-                            &assigned,
-                            iteration_input,
-                            &allowed_outcomes,
-                            &cancelled,
-                            &mut observer,
-                        )?;
-                        if let Some(next) = guarded.take_usage() {
+                        let started = Instant::now();
+                        let turn = guarded
+                            .run_turn(
+                                TurnRequest {
+                                    worktree: &worktree_path,
+                                    agent: &assigned,
+                                    prompt: iteration_input,
+                                    allowed_outcomes: &allowed_outcomes,
+                                    session,
+                                },
+                                &cancelled,
+                                &mut observer,
+                            )
+                            .map_err(|error| error.to_string())?;
+                        let elapsed_ms = started.elapsed().as_millis();
+                        if let Some(next) = turn.usage {
                             let previous = completed_iteration_usage.borrow_mut().take();
                             let combined = match previous {
                                 Some(previous) => {
@@ -1348,19 +1368,43 @@ pub fn execute_graph(
                             *completed_iteration_usage.borrow_mut() = Some(combined.clone());
                             *usage.borrow_mut() = Some(combined);
                         }
-                        *report_error.borrow_mut() = guarded.take_report_error();
-                        Ok((output, guarded.take_decision()))
-                    });
-                let (output, decision) = match loop_result {
+                        let report_state = match &turn.report {
+                            TurnReport::Invalid(_) => "invalid",
+                            TurnReport::Missing => "missing",
+                            TurnReport::Reported(decision) if !decision.loop_complete => {
+                                "incomplete"
+                            }
+                            TurnReport::Reported(_) => "completion reported",
+                        };
+                        append_bounded_trace(
+                            &mut run,
+                            [RunTraceEntry {
+                                attempt: Some(attempt_number),
+                                occurred_at: utc_now(),
+                                kind: "ralphIterationFinished".into(),
+                                content: format!(
+                                    "Ralph loop {iteration}/{max_iterations}: {elapsed_ms} ms; report: {report_state}; repair round: {retries}"
+                                ),
+                            }],
+                        );
+                        Ok((turn.output, turn.report))
+                    },
+                );
+                let (output, report) = match loop_result {
                     Ok(result) => result,
                     Err(error) => break Err(error),
+                };
+                let (decision, report_error) = match report {
+                    TurnReport::Reported(decision) => (Some(decision), None),
+                    TurnReport::Missing => (None, None),
+                    TurnReport::Invalid(error) => (None, Some(error)),
                 };
                 match validate_agent_response(
                     step,
                     &allowed_outcomes,
                     output,
                     decision,
-                    report_error.borrow_mut().take(),
+                    report_error,
                 ) {
                     Ok(response) => break Ok(response),
                     Err(error) if retries < MAX_REPORT_RETRIES => {
@@ -1520,7 +1564,7 @@ mod tests {
             match calls.len() {
                 1 => Ok((
                     "partial result".into(),
-                    Some(AgentDecision {
+                    TurnReport::Reported(AgentDecision {
                         loop_complete: false,
                         outcome: Outcome::Completed,
                         summary: "partial".into(),
@@ -1529,7 +1573,7 @@ mod tests {
                 )),
                 _ => Ok((
                     "finished".into(),
-                    Some(AgentDecision {
+                    TurnReport::Reported(AgentDecision {
                         loop_complete: true,
                         outcome: Outcome::Completed,
                         summary: "finished".into(),
@@ -1552,7 +1596,7 @@ mod tests {
             calls += 1;
             Ok((
                 "still working".into(),
-                Some(AgentDecision {
+                TurnReport::Reported(AgentDecision {
                     loop_complete: false,
                     outcome: Outcome::Completed,
                     summary: "still working".into(),

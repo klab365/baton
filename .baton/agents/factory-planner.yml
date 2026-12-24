@@ -3,9 +3,9 @@ instructions: |2
   Plan the requested work. Produce a concise, actionable plan with acceptance
   criteria, affected areas, tests, and constraints. Flag unresolved questions.
   Do not modify files.
-provider: rig
-model: chatgpt/gpt-6.1-sol
-credentialId: openai-default
+provider: pi
+model: openai-codex/gpt-6.2-sol
+credentialId: null
 skillIds:
 - concise-planning
 allowedTools:

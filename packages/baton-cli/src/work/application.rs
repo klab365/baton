@@ -254,7 +254,10 @@ impl WorkApplication {
                 })();
                 let mut runtime = match setup {
                     Ok(runtime) => runtime,
-                    Err(_) => {
+                    Err(error) => {
+                        let migration = error
+                            .starts_with("Rig execution was removed.")
+                            .then_some(error);
                         self.mediator
                             .send(FailWork {
                                 id: id.clone(),
@@ -264,22 +267,22 @@ impl WorkApplication {
                                 input: recorded_input,
                                 trace: vec![],
                                 failure: WorkFailure::Runtime,
-                                failure_detail: None,
+                                failure_detail: migration.clone(),
                             })
                             .await?;
-                        return Err(WorkFailure::Runtime.message().into());
+                        return Err(
+                            migration.unwrap_or_else(|| WorkFailure::Runtime.message().into())
+                        );
                     }
                 };
-                let history_unavailable = if let Some(agent) = &agent {
-                    let required = run
-                        .session
+                let history_required = if let Some(agent) = &agent {
+                    run.session
                         .as_ref()
                         .is_some_and(|session| session.conversation_agents.contains(&agent.id))
-                        || run.steps.iter().any(|attempt| {
-                            attempt.agent_id == agent.id && attempt.output.is_some()
-                        });
-                    runtime.set_history_required(required);
-                    required && !runtime.supports_session_resumption(agent)
+                        || run
+                            .steps
+                            .iter()
+                            .any(|attempt| attempt.agent_id == agent.id && attempt.output.is_some())
                 } else {
                     false
                 };
@@ -342,7 +345,7 @@ impl WorkApplication {
                         return Ok((outcome, summary, None, vec![], None));
                     }
                     let agent = agent.ok_or("Current step has no configured agent")?;
-                    if history_unavailable {
+                    if history_required && !runtime.supports_session_resumption(&agent) {
                         return Err(StepFailure::Runtime(
                             "Runtime does not support resuming this agent's session".into(),
                         ));
@@ -422,15 +425,20 @@ impl WorkApplication {
                                 content: format!("Ralph loop {loop_iterations}/{}", execution_step.max_attempts.unwrap_or(100)),
                             },
                         ))?;
-                        let output = runtime.execute_pipeline_step_observing(
-                            &workspace,
-                            &agent,
-                            &runtime_input,
-                            &allowed,
+                        use baton_core::ports::runtime::{TurnReport, TurnRequest, TurnSession};
+                        let turn = runtime.run_turn(
+                            TurnRequest {
+                                worktree: &workspace,
+                                agent: &agent,
+                                prompt: &runtime_input,
+                                allowed_outcomes: &allowed,
+                                session: if history_required { TurnSession::ResumeRequired } else { TurnSession::ResumeIfAvailable },
+                            },
                             &cancelled,
                             &mut observer,
-                        )?;
-                        match runtime.take_usage() {
+                        ).map_err(|error| StepFailure::Runtime(error.to_string()))?;
+                        let output = turn.output;
+                        match turn.usage {
                             Some(next) => {
                                 let previous = usage.borrow_mut().take();
                                 *usage.borrow_mut() = Some(match previous {
@@ -442,8 +450,11 @@ impl WorkApplication {
                             None => usage_incomplete = true,
                         }
                         trace.extend(runtime.take_trace());
-                        let report_error = runtime.take_report_error();
-                        let decision = runtime.take_decision();
+                        let (decision, report_error) = match turn.report {
+                            TurnReport::Reported(decision) => (Some(decision), None),
+                            TurnReport::Missing => (None, None),
+                            TurnReport::Invalid(error) => (None, Some(error)),
+                        };
                         if decision.as_ref().is_some_and(|decision| !decision.loop_complete) {
                             runtime_input = format!("{loop_input}\n\nPrevious iteration result:\n{output}\n\nContinue working and call report_outcome with loop_complete=true only when complete.");
                             continue;

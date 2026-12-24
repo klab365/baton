@@ -2,7 +2,6 @@
 //! Domain models and execution contracts remain in their dedicated core modules.
 
 pub mod agents;
-pub mod credentials;
 pub mod human_actions;
 pub mod pipeline_engine;
 pub mod pipelines;

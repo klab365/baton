@@ -420,6 +420,13 @@ fn agent_gets_a_bounded_repair_request_when_structured_handoff_is_missing() {
         .unwrap();
     assert_eq!(build.status, Status::Succeeded);
     assert!(build.structured_handoff.is_some());
+    assert!(run.trace.iter().any(|entry| {
+        entry.kind == "ralphIterationFinished"
+            && entry.attempt == Some(build.attempt)
+            && entry
+                .content
+                .contains(" ms; report: completion reported; repair round: 1")
+    }));
     assert!(
         build
             .input
@@ -1661,13 +1668,15 @@ fn routed_agent_rework_continues_with_handoff_before_completion() {
     assert_eq!(run.steps.len(), 5, "{:#?}", run.steps);
     assert_eq!(run.steps[0].output.as_deref(), Some("Tool handoff"));
     assert_eq!(run.handoff.as_deref(), Some("Verified"));
-    assert_eq!(run.trace.len(), 10);
-    assert!(
-        run.trace
-            .iter()
-            .enumerate()
-            .all(|(index, trace)| { trace.attempt == Some((index / 2 + 1) as u32) })
-    );
+    assert_eq!(run.trace.len(), 15);
+    for (index, traces) in run.trace.chunks_exact(3).enumerate() {
+        assert!(
+            traces
+                .iter()
+                .all(|trace| trace.attempt == Some((index + 1) as u32))
+        );
+        assert_eq!(traces[2].kind, "ralphIterationFinished");
+    }
     assert!(
         run.events
             .iter()

@@ -1,6 +1,9 @@
 use crate::{
-    domain::project::{Agent, ConfigSnapshot, ConfigState},
-    ports::project_config::ProjectConfigRepository,
+    domain::{
+        project::{Agent, ConfigSnapshot, ConfigState},
+        runtime::RuntimeModel,
+    },
+    ports::{project_config::ProjectConfigRepository, runtime::AgentRuntimeFactory},
 };
 use medi_rs::{MediCommand, medi_handler, medi_module};
 use std::sync::Arc;
@@ -33,6 +36,25 @@ pub struct AgentRepositoryResource(pub Arc<dyn ProjectConfigRepository>);
 #[derive(MediCommand)]
 #[medi_command(return_type = ConfigSnapshot, error_type = AgentError)]
 pub struct ListAgents;
+
+#[derive(Clone)]
+pub struct AgentRuntimeResource(pub Arc<dyn AgentRuntimeFactory>);
+
+#[derive(MediCommand)]
+#[medi_command(return_type = Vec<RuntimeModel>, error_type = AgentError)]
+pub struct ListPiModels;
+
+#[medi_handler]
+async fn list_pi_models_handler(
+    runtime: AgentRuntimeResource,
+    _command: ListPiModels,
+) -> Result<Vec<RuntimeModel>, AgentError> {
+    runtime
+        .0
+        .list_pi_models()
+        .await
+        .map_err(AgentError::Storage)
+}
 
 #[derive(MediCommand)]
 #[medi_command(error_type = AgentError)]
@@ -134,8 +156,12 @@ async fn mutate_agent_handler(
 
 medi_module! {
     pub manifest agents_feature;
-    resources { agent_repository: crate::features::agents::AgentRepositoryResource; }
+    resources {
+        agent_repository: crate::features::agents::AgentRepositoryResource;
+        agent_runtime: crate::features::agents::AgentRuntimeResource;
+    }
     commands {
+        crate::features::agents::ListPiModels => crate::features::agents::list_pi_models_handler;
         crate::features::agents::ListAgents => crate::features::agents::list_agents_handler;
         crate::features::agents::MutateAgent => crate::features::agents::mutate_agent_handler;
     }

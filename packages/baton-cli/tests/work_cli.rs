@@ -701,7 +701,31 @@ fn cli_execute_runs_runtime_and_saves_result_across_processes() {
     );
 }
 
+#[test]
+fn cli_rejects_execution_of_a_legacy_rig_agent() {
+    let f = Fixture::new();
+    common::write_config(
+        &f.path,
+        &json!({
+            "schemaVersion": 7,
+            "agents": [{"id":"worker", "instructions":"Implement", "provider":"rig", "skillIds":[]}],
+            "pipelines": [{"id":"factory", "steps":[{"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "transitions":[{"outcome":"completed","to":null}]}]}]
+        }),
+    );
+    let start = f.value(&[
+        "start",
+        "--issue",
+        "Implement feature",
+        "--pipeline",
+        "factory",
+    ]);
+    let result = f.work(&["execute", "--run", start["id"].as_str().unwrap()]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Rig execution was removed"));
+}
+
 #[tokio::test]
+#[ignore = "Rig execution has been removed; superseded by the Pi CLI and legacy rejection tests"]
 async fn cli_executes_rig_against_local_ollama_provider() {
     use baton_core::{
         domain::credentials::{Credential, CredentialStatus, CredentialType},

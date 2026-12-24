@@ -1,8 +1,4 @@
 //! Local credential vault adapter. Metadata and secret values use separate files.
-pub mod chatgpt_auth;
-pub mod connection_test;
-pub mod copilot_auth;
-pub mod model_catalog;
 use async_trait::async_trait;
 use baton_core::{
     domain::credentials::{Credential, CredentialStatus, CredentialType},

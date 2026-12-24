@@ -10,7 +10,7 @@ test("mobile navigation shows every destination without horizontal scrolling", a
 			return route.fulfill({ json: { status: "ready", name: "Test" } });
 		if (path === "/api/version")
 			return route.fulfill({ json: { version: "test" } });
-		if (["/api/tasks", "/api/runs", "/api/credentials"].includes(path))
+		if (["/api/tasks", "/api/runs"].includes(path))
 			return route.fulfill({ json: [] });
 		return route.fulfill({ json: {} });
 	});
@@ -31,4 +31,6 @@ test("mobile navigation shows every destination without horizontal scrolling", a
 	]) {
 		await expect(nav.getByRole("link", { name })).toBeInViewport({ ratio: 1 });
 	}
+	await page.getByRole("link", { name: /runtime setup/i }).first().click();
+	await expect(page.getByRole("heading", { name: "Pi CLI setup" })).toBeVisible();
 });

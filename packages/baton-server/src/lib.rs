@@ -65,11 +65,7 @@ async fn web_fallback(OriginalUri(uri): OriginalUri) -> impl IntoResponse {
     )
 }
 use baton_adapters::{
-    credentials::{
-        FilesystemCredentialRepository, LocalCredentialTypeCatalog,
-        chatgpt_auth::ChatGptAuthManager, connection_test::LocalConnectionTester,
-        copilot_auth::CopilotAuthManager, model_catalog::RigCredentialModelCatalog,
-    },
+    credentials::FilesystemCredentialRepository,
     repositories::{
         filesystem_run::FilesystemRunRepository, filesystem_task::FilesystemTaskRepository,
         yaml_project_config::YamlProjectConfigRepository as FilesystemProjectConfigRepository,
@@ -88,9 +84,6 @@ use baton_core::{
 pub struct AppState {
     project_dir: Arc<PathBuf>,
     mediator: Arc<mediator::ServerMediator>,
-    pub(crate) chatgpt_auth: ChatGptAuthManager,
-    pub(crate) copilot_auth: CopilotAuthManager,
-    pub(crate) credential_operations: Arc<tokio::sync::Mutex<()>>,
     pub(crate) run_updates: tokio::sync::broadcast::Sender<String>,
 }
 
@@ -105,20 +98,7 @@ impl AppState {
         let credential_store = FilesystemCredentialRepository::for_project(&project_dir)
             .expect("local credential storage path must be available");
         let auth_root = credential_store.root_path().to_path_buf();
-        let chatgpt_auth = ChatGptAuthManager::new(auth_root.clone());
-        let copilot_auth = CopilotAuthManager::new(auth_root.clone());
-        let credentials: Arc<dyn baton_core::ports::credentials::CredentialRepository> =
-            Arc::new(credential_store);
-        let credential_types: Arc<dyn baton_core::ports::credentials::CredentialTypeCatalog> =
-            Arc::new(LocalCredentialTypeCatalog);
-        let credential_models: Arc<dyn baton_core::ports::credentials::CredentialModelCatalog> =
-            Arc::new(RigCredentialModelCatalog {
-                auth_root: auth_root.clone(),
-            });
-        let credential_tests = Arc::new(LocalConnectionTester {
-            copilot: copilot_auth.clone(),
-            auth_root: auth_root.clone(),
-        });
+        let credentials = Arc::new(credential_store);
         let (run_updates, _) = tokio::sync::broadcast::channel(256);
         let task_repository: Arc<dyn TaskRepository> = Arc::new(NotifyingTaskRepository {
             inner: FilesystemTaskRepository(project_dir.clone()),
@@ -130,7 +110,7 @@ impl AppState {
         });
         let runtime_factory: Arc<dyn AgentRuntimeFactory> = Arc::new(ConfiguredRuntimeFactory {
             project_dir: project_dir.clone(),
-            credentials: credentials.clone(),
+            credentials,
             auth_root,
         });
         let skills: Arc<dyn baton_core::ports::skills::SkillRepository> = Arc::new(
@@ -179,10 +159,6 @@ impl AppState {
         };
         let mediator = Arc::new(mediator::new(
             repository.clone(),
-            credentials,
-            credential_types,
-            credential_models,
-            credential_tests,
             task_resources,
             run_resources,
             skills,
@@ -191,9 +167,6 @@ impl AppState {
         Self {
             project_dir: Arc::new(project_dir),
             mediator,
-            chatgpt_auth,
-            copilot_auth,
-            credential_operations: Arc::new(tokio::sync::Mutex::new(())),
             run_updates,
         }
     }
@@ -276,7 +249,6 @@ pub fn router(state: AppState) -> Router {
         .merge(routes::project::router())
         .merge(routes::agents::router())
         .merge(routes::skills::router())
-        .merge(routes::credentials::router())
         .merge(routes::tasks::router())
         .merge(routes::pipelines::router())
         .merge(routes::runs::router())

@@ -3,10 +3,9 @@
 #![allow(clippy::too_many_arguments)]
 
 use baton_core::{
-    agents_feature, credentials_feature,
+    agents_feature,
     features::{
-        agents::AgentRepositoryResource,
-        credentials::CredentialRepositoryResource,
+        agents::{AgentRepositoryResource, AgentRuntimeResource},
         pipelines::PipelineRepositoryResource,
         runs::RunFeatureResources,
         skills::{SkillDownloaderResource, SkillRepositoryResource},
@@ -27,7 +26,6 @@ mediator! {
             project_config,
             agents_feature,
             pipelines_feature,
-            credentials_feature,
             tasks_feature,
             runs_feature,
             skills_feature
@@ -37,10 +35,6 @@ mediator! {
 
 pub fn new(
     repository: Arc<dyn ProjectConfigRepository>,
-    credentials: Arc<dyn baton_core::ports::credentials::CredentialRepository>,
-    credential_types: Arc<dyn baton_core::ports::credentials::CredentialTypeCatalog>,
-    credential_models: Arc<dyn baton_core::ports::credentials::CredentialModelCatalog>,
-    credential_tests: Arc<dyn baton_core::ports::credentials::CredentialConnectionTester>,
     task_resources: TaskFeatureResources,
     run_resources: RunFeatureResources,
     skills: Arc<dyn baton_core::ports::skills::SkillRepository>,
@@ -49,14 +43,8 @@ pub fn new(
     ServerMediator::builder()
         .repository(repository.clone())
         .agent_repository(AgentRepositoryResource(repository.clone()))
+        .agent_runtime(AgentRuntimeResource(run_resources.runtime_factory.clone()))
         .pipeline_repository(PipelineRepositoryResource(repository.clone()))
-        .credential_repository(CredentialRepositoryResource(
-            credentials,
-            credential_types,
-            run_resources.runs.clone(),
-            credential_models,
-            credential_tests,
-        ))
         .task_resources(task_resources)
         .run_resources(run_resources)
         .skill_repository(SkillRepositoryResource(skills, repository))

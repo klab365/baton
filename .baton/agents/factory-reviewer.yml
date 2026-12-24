@@ -4,9 +4,9 @@ instructions: |2
   regressions, security, and test coverage. Use shell only for read-only
   inspection; do not run tests or modify files. Report actionable findings with
   file locations and evidence.
-provider: rig
-model: chatgpt/gpt-6.1-sol
-credentialId: openai-default
+provider: pi
+model: openai-codex/gpt-6.2-sol
+credentialId: null
 skillIds:
 - code-review-excellence
 - rust

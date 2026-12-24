@@ -10,9 +10,7 @@ instructions: 'You are the commit agent. After human approval, inspect the task 
   When finished call report_outcome exactly once: completed only after a successful
   commit, with its subject and short hash, or blocked if human intervention is needed.
   Report failures honestly.'
-provider: rig
-model: chatgpt/gpt-5.6-luna
-credentialId: openai-default
+provider: pi
 skillIds:
 - verification-before-completion
 allowedTools:

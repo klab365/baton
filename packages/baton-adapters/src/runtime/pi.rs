@@ -3,8 +3,11 @@ use baton_core::{
     domain::{
         pipeline::RunTraceEntry,
         project::{Agent, Outcome},
+        runtime::RuntimeModel,
     },
-    ports::runtime::{AgentDecision, report_outcome_description},
+    ports::runtime::{
+        AgentDecision, TurnReport, TurnResult, TurnSession, report_outcome_description,
+    },
 };
 use std::{
     io::{Read, Write},
@@ -12,6 +15,71 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
+
+pub(super) async fn list_models(directory: &Path) -> Result<Vec<RuntimeModel>, String> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new("pi")
+            .current_dir(directory)
+            .arg("--list-models")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "Pi model discovery timed out")?
+    .map_err(|_| "Could not start Pi CLI; check that pi is on the Baton server's PATH")?;
+    if !output.status.success() {
+        return Err(
+            "Pi CLI could not list models; check pi --list-models on the Baton server".into(),
+        );
+    }
+    parse_model_list(std::str::from_utf8(&output.stdout).map_err(|_| "Invalid Pi model list")?)
+}
+
+fn parse_model_list(output: &str) -> Result<Vec<RuntimeModel>, String> {
+    let mut lines = output.lines().filter(|line| !line.trim().is_empty());
+    let Some(header) = lines.next() else {
+        return Ok(Vec::new());
+    };
+    if header.trim() == "No models available" {
+        return Ok(Vec::new());
+    }
+    if !header.split_whitespace().take(2).eq(["provider", "model"]) {
+        return Err(
+            "Unrecognized Pi model list; check pi --list-models on the Baton server".into(),
+        );
+    }
+    lines
+        .map(|line| {
+            let mut fields = line.split_whitespace();
+            match (fields.next(), fields.next()) {
+                (Some(provider), Some(model)) if !provider.contains('/') => Ok(RuntimeModel {
+                    provider: provider.into(),
+                    model: model.into(),
+                }),
+                _ => Err("Invalid Pi model list row".into()),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn parses_pi_model_catalog_with_provider_and_full_model_id() {
+    let models = parse_model_list(
+        "provider  model  context  max-out  thinking  images\nopenrouter  org/model  1M  16K  yes  yes\n",
+    )
+    .unwrap();
+    assert_eq!(
+        models,
+        [RuntimeModel {
+            provider: "openrouter".into(),
+            model: "org/model".into()
+        }]
+    );
+    assert!(parse_model_list("unexpected output").is_err());
+    assert!(parse_model_list("").unwrap().is_empty());
+}
 
 fn spawn_with_retry<T>(
     mut spawn: impl FnMut() -> std::io::Result<T>,
@@ -365,13 +433,17 @@ fn provider_failure(
 
 pub(super) fn execute(
     runtime: &mut ConfiguredRuntime,
-    directory: &Path,
-    agent: &Agent,
-    input: &str,
-    allowed_outcomes: &[Outcome],
+    request: baton_core::ports::runtime::TurnRequest<'_>,
     cancelled: &dyn Fn() -> bool,
     observer: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
-) -> Result<String, String> {
+) -> Result<TurnResult, String> {
+    let baton_core::ports::runtime::TurnRequest {
+        worktree: directory,
+        agent,
+        prompt: input,
+        allowed_outcomes,
+        session: session_mode,
+    } = request;
     if agent.id.is_empty()
         || !agent
             .id
@@ -399,7 +471,7 @@ pub(super) fn execute(
     let prompt = input.to_owned();
     {
         let existing = session_file(&session, directory)?;
-        if runtime.history_required && existing.is_none() {
+        if session_mode == TurnSession::ResumeRequired && existing.is_none() {
             return Err("Pi agent session is missing; manual recovery required".into());
         }
         let marker = session.join("baton-inflight");
@@ -489,7 +561,7 @@ fn execute_once(
     input: &str,
     allowed_outcomes: &[Outcome],
     context: PiExecution<'_>,
-) -> Result<String, String> {
+) -> Result<TurnResult, String> {
     let PiExecution {
         cancelled,
         observer,
@@ -700,7 +772,7 @@ fn execute_once(
     let output = String::from_utf8(collected.stdout)
         .map_err(|_| "Pi returned non-UTF-8 output".to_owned())?;
     let path = extension_dir.path().join("outcome.json");
-    match std::fs::File::open(path) {
+    let report = match std::fs::File::open(path) {
         Ok(file) => {
             let (data, truncated) = read_capped(file, 16 * 1024 * 1024);
             if truncated {
@@ -708,16 +780,20 @@ fn execute_once(
             }
             match serde_json::from_slice::<serde_json::Value>(&data) {
                 Ok(report) => match AgentDecision::from_report(report, allowed_outcomes) {
-                    Ok(decision) => runtime.decision = Some(decision),
-                    Err(error) => runtime.report_error = Some(error),
+                    Ok(decision) => TurnReport::Reported(decision),
+                    Err(error) => TurnReport::Invalid(error),
                 },
                 Err(error) => {
-                    runtime.report_error = Some(format!("Invalid report_outcome payload: {error}"));
+                    TurnReport::Invalid(format!("Invalid report_outcome payload: {error}"))
                 }
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => TurnReport::Missing,
         Err(error) => return Err(format!("Read Pi outcome: {error}")),
-    }
-    Ok(output)
+    };
+    Ok(TurnResult {
+        output,
+        report,
+        usage: None,
+    })
 }

@@ -5,38 +5,35 @@ use baton_core::{
         project::{Agent, Outcome, ProjectConfig},
         runtime::RuntimeKind,
     },
-    ports::runtime::{AgentDecision, AgentRuntime, AgentRuntimeFactory},
+    ports::runtime::{
+        AgentDecision, AgentRuntime, AgentRuntimeFactory, RuntimeError, RuntimeObservation,
+        TurnReport, TurnRequest, TurnResult, TurnSession,
+    },
 };
 use std::{path::Path, sync::Arc};
 
 fn supports_thinking_level(agent: &Agent) -> bool {
-    match agent.runtime_kind {
-        RuntimeKind::Pi => true,
-        RuntimeKind::Rig => agent.model.is_some(),
-        RuntimeKind::Fake => false,
-    }
+    agent.runtime_kind == RuntimeKind::Pi
 }
 
 /// Dispatch strictly by the agent's configured runtime. Never fall back.
 pub struct ConfiguredRuntime {
     skills: Vec<baton_core::domain::project::Skill>,
     pub(super) run_id: String,
-    pub(super) history_required: bool,
+    history_required: bool,
     structured_handoff_required: bool,
     pub(super) structured_history: Vec<baton_core::domain::pipeline::StructuredHandoffAttempt>,
     fake: super::FakeRuntime,
-    pub(super) decision: Option<AgentDecision>,
-    pub(super) report_error: Option<String>,
+    decision: Option<AgentDecision>,
+    report_error: Option<String>,
     pub(super) trace: Vec<RunTraceEntry>,
     usage: Option<baton_core::domain::pipeline::ModelUsage>,
-    credentials: Arc<dyn baton_core::ports::credentials::CredentialRepository>,
     pub(super) auth_root: std::path::PathBuf,
-    _credential_leases: Option<Box<dyn baton_core::ports::credentials::CredentialLease>>,
     pub(super) pi_command: std::ffi::OsString,
 }
 impl ConfiguredRuntime {
     pub fn new(
-        credentials: Arc<dyn baton_core::ports::credentials::CredentialRepository>,
+        _credentials: Arc<dyn baton_core::ports::credentials::CredentialRepository>,
         auth_root: std::path::PathBuf,
         skills: Vec<baton_core::domain::project::Skill>,
     ) -> Self {
@@ -51,9 +48,7 @@ impl ConfiguredRuntime {
             report_error: None,
             trace: Vec::new(),
             usage: None,
-            credentials,
             auth_root,
-            _credential_leases: None,
             pi_command: "pi".into(),
         }
     }
@@ -65,7 +60,14 @@ pub struct ConfiguredRuntimeFactory {
     pub auth_root: std::path::PathBuf,
 }
 
+#[async_trait::async_trait]
 impl AgentRuntimeFactory for ConfiguredRuntimeFactory {
+    async fn list_pi_models(
+        &self,
+    ) -> Result<Vec<baton_core::domain::runtime::RuntimeModel>, String> {
+        super::pi::list_models(&self.project_dir).await
+    }
+
     fn create(
         &self,
         config: &ProjectConfig,
@@ -77,33 +79,71 @@ impl AgentRuntimeFactory for ConfiguredRuntimeFactory {
             .iter()
             .find(|pipeline| pipeline.id == pipeline_id)
             .ok_or("Selected pipeline does not exist")?;
-        let ids = pipeline
-            .steps
-            .iter()
-            .filter(|step| !step.is_human())
-            .filter_map(|step| {
-                config
-                    .agents
-                    .iter()
-                    .find(|agent| agent.id == step.agent_id())
-                    .and_then(|agent| {
-                        (agent.runtime_kind == RuntimeKind::Rig)
-                            .then(|| agent.credential_id.clone())
-                            .flatten()
-                    })
-            })
-            .collect::<Vec<_>>();
-        let leases = self.credentials.acquire_run_leases(&ids)?;
+        for step in &pipeline.steps {
+            if let Some(agent) = config
+                .agents
+                .iter()
+                .find(|agent| agent.id == step.agent_id())
+            {
+                if agent.runtime_kind == RuntimeKind::Rig {
+                    return Err(removed_runtime(agent));
+                }
+            }
+        }
         let skills =
             crate::skills::FilesystemSkillRepository::new(self.project_dir.clone()).list()?;
-        let mut runtime =
-            ConfiguredRuntime::new(self.credentials.clone(), self.auth_root.clone(), skills);
-        runtime._credential_leases = leases;
-        Ok(Box::new(runtime))
+        Ok(Box::new(ConfiguredRuntime::new(
+            self.credentials.clone(),
+            self.auth_root.clone(),
+            skills,
+        )))
     }
 }
 
+fn removed_runtime(agent: &Agent) -> String {
+    format!(
+        "Rig execution was removed. Change agent {:?} to Pi CLI before running it",
+        agent.id
+    )
+}
+
 impl AgentRuntime for ConfiguredRuntime {
+    fn run_turn(
+        &mut self,
+        request: TurnRequest<'_>,
+        cancelled: &dyn Fn() -> bool,
+        observer: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+    ) -> Result<TurnResult, RuntimeError> {
+        self.trace.clear();
+        if cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
+        if request.agent.runtime_kind == RuntimeKind::Rig {
+            return Err(RuntimeError::Failed(removed_runtime(request.agent)));
+        }
+        let agent = baton_core::features::skills::resolve(request.agent, &self.skills)
+            .map_err(RuntimeError::Failed)?;
+        if agent.thinking_level.is_some() && !supports_thinking_level(&agent) {
+            return Err(RuntimeError::Failed("Agent thinkingLevel is not supported for this runtime/model/level combination; remove it to run this agent".into()));
+        }
+        let request = TurnRequest {
+            agent: &agent,
+            ..request
+        };
+        if agent.runtime_kind == RuntimeKind::Fake {
+            self.fake
+                .set_structured_handoff_required(self.structured_handoff_required);
+            return self.fake.run_turn(request, cancelled, observer);
+        }
+        let mut trace_observer = |entry| observer(RuntimeObservation::Trace(entry));
+        super::pi::execute(self, request, cancelled, &mut trace_observer).map_err(|error| {
+            if cancelled() {
+                RuntimeError::Cancelled
+            } else {
+                RuntimeError::Failed(error)
+            }
+        })
+    }
     fn list_models(&mut self) -> Result<Vec<baton_core::domain::runtime::RuntimeModel>, String> {
         Err("This runtime does not expose model discovery".into())
     }
@@ -111,7 +151,7 @@ impl AgentRuntime for ConfiguredRuntime {
         Vec::new()
     }
     fn supports_session_resumption(&self, agent: &Agent) -> bool {
-        matches!(agent.runtime_kind, RuntimeKind::Rig | RuntimeKind::Pi)
+        agent.runtime_kind == RuntimeKind::Pi
     }
 
     fn set_run_id(&mut self, run_id: &str) -> Result<(), String> {
@@ -214,80 +254,33 @@ impl AgentRuntime for ConfiguredRuntime {
         self.report_error = None;
         self.trace.clear();
         self.usage = None;
-        let resolved = baton_core::features::skills::resolve(agent, &self.skills)?;
-        let agent = &resolved;
-        if agent.thinking_level.is_some() && !supports_thinking_level(agent) {
-            return Err("Agent thinkingLevel is not supported for this runtime/model/level combination; remove it to run this agent".into());
-        }
-        match agent.runtime_kind {
-            RuntimeKind::Rig => {
-                let runtime_credential = if let Some(id) = agent.credential_id.as_deref() {
-                    let metadata = self.credentials.get_sync(id)?.ok_or_else(|| {
-                        format!("Credential {id:?} was deleted or is unavailable; select another credential for this agent")
-                    })?;
-                    let secret = self.credentials.secret_sync(id)?;
-                    Some((metadata, secret))
-                } else {
-                    None
-                };
-                let (output, decision, report_error, trace, usage) =
-                    super::rig::RigRuntime::execute(
-                        directory,
-                        agent,
-                        &self.skills,
-                        input,
-                        super::rig::RigAgentContext {
-                            agent,
-                            run_id: &self.run_id,
-                            session_root: &self.auth_root,
-                            history_required: self.history_required,
-                            credential: runtime_credential,
-                            auth_store_dir: agent
-                                .credential_id
-                                .as_ref()
-                                .map(|id| self.auth_root.join("auth").join(id)),
-                            structured_history: &self.structured_history,
-                            observer,
-                            handler_override: None,
-                        },
-                        allowed_outcomes,
-                        cancelled,
-                    )?;
-                self.decision = decision;
-                self.report_error = report_error;
-                self.trace = trace;
-                self.usage = usage;
-                Ok(output)
-            }
-            RuntimeKind::Fake => {
-                self.fake
-                    .set_structured_handoff_required(self.structured_handoff_required);
-                let output = self.fake.execute_pipeline_step_observing(
-                    directory,
+        let turn = self
+            .run_turn(
+                TurnRequest {
+                    worktree: directory,
                     agent,
-                    input,
+                    prompt: input,
                     allowed_outcomes,
-                    cancelled,
-                    observer,
-                )?;
-                self.decision = self.fake.take_decision();
-                self.usage = self.fake.take_usage();
-                Ok(output)
-            }
-            RuntimeKind::Pi => {
-                let mut trace_observer =
-                    |entry| observer(baton_core::ports::runtime::RuntimeObservation::Trace(entry));
-                super::pi::execute(
-                    self,
-                    directory,
-                    agent,
-                    input,
-                    allowed_outcomes,
-                    cancelled,
-                    &mut trace_observer,
-                )
-            }
+                    session: if self.history_required {
+                        TurnSession::ResumeRequired
+                    } else {
+                        TurnSession::ResumeIfAvailable
+                    },
+                },
+                cancelled,
+                observer,
+            )
+            .map_err(|error| match error {
+                RuntimeError::Cancelled => "Agent execution cancelled".into(),
+                other => other.to_string(),
+            })?;
+        match turn.report {
+            TurnReport::Reported(decision) => self.decision = Some(decision),
+            TurnReport::Invalid(error) => self.report_error = Some(error),
+            TurnReport::Missing => {}
         }
+        self.usage = turn.usage;
+        Ok(turn.output)
     }
     fn take_decision(&mut self) -> Option<AgentDecision> {
         self.decision.take()
@@ -308,35 +301,10 @@ mod tests {
     use super::*;
     use crate::credentials::FilesystemCredentialRepository;
     use baton_core::{
-        domain::runtime::RuntimeKind,
-        features::pipeline_engine::start_pipeline,
-        ports::{credentials::CredentialRepository, runs::RunRepository},
+        domain::runtime::RuntimeKind, features::pipeline_engine::start_pipeline,
+        ports::runs::RunRepository,
     };
     use std::time::Duration;
-
-    #[test]
-    fn rig_thinking_levels_are_deferred_to_model_catalog_validation() {
-        for provider in ["copilot", "github-copilot"] {
-            let agent: Agent = serde_json::from_value(serde_json::json!({
-                "id":"agent", "instructions":"role", "provider":"rig",
-                "model":format!("{provider}/gpt-5.3-codex"), "skillIds":[], "thinkingLevel":"high"
-            }))
-            .unwrap();
-            assert!(super::supports_thinking_level(&agent));
-        }
-        for (provider, model, level) in [
-            ("copilot", "gpt-5.3-codex", "low"),
-            ("openai", "gpt-5.3-codex", "high"),
-            ("copilot", "other", "high"),
-        ] {
-            let agent: Agent = serde_json::from_value(serde_json::json!({
-                "id":"agent", "instructions":"role", "provider":"rig",
-                "model":format!("{provider}/{model}"), "skillIds":[], "thinkingLevel":level
-            }))
-            .unwrap();
-            assert!(super::supports_thinking_level(&agent));
-        }
-    }
 
     #[cfg(unix)]
     #[test]
@@ -363,7 +331,11 @@ mod tests {
             let error = runtime
                 .execute_pipeline_step(root.path(), &agent, "prompt", &[], &|| false)
                 .unwrap_err();
-            assert!(error.contains("thinkingLevel is not supported"), "{error}");
+            let expected = match runtime_kind {
+                RuntimeKind::Rig => "Rig execution was removed",
+                _ => "thinkingLevel is not supported",
+            };
+            assert!(error.contains(expected), "{error}");
             assert!(!marker.exists());
         }
     }
@@ -570,14 +542,28 @@ printf 'done'
 "#,
         )
         .unwrap();
+        use baton_core::ports::runtime::{TurnReport, TurnRequest, TurnSession};
         let allowed = [Outcome::Completed, Outcome::Blocked];
-        assert_eq!(
+        let run_turn = |runtime: &mut ConfiguredRuntime| {
             runtime
-                .execute_pipeline_step(root.path(), &agent, "task", &allowed, &|| false)
-                .unwrap(),
-            "done"
-        );
-        let decision = runtime.take_decision().unwrap();
+                .run_turn(
+                    TurnRequest {
+                        worktree: root.path(),
+                        agent: &agent,
+                        prompt: "task",
+                        allowed_outcomes: &allowed,
+                        session: TurnSession::ResumeIfAvailable,
+                    },
+                    &|| false,
+                    &mut |_| Ok(()),
+                )
+                .unwrap()
+        };
+        let turn = run_turn(&mut runtime);
+        assert_eq!(turn.output, "done");
+        let TurnReport::Reported(decision) = turn.report else {
+            panic!("Expected a validated Pi report, got {:?}", turn.report);
+        };
         assert_eq!(decision.outcome, Outcome::Completed);
         assert_eq!(decision.summary, "handoff");
         let calls = root.path().join("followup-calls");
@@ -589,23 +575,15 @@ printf 'done'
             ),
         )
         .unwrap();
-        assert_eq!(
-            runtime
-                .execute_pipeline_step(root.path(), &agent, "task", &allowed, &|| false)
-                .unwrap(),
-            "no tool call"
-        );
-        assert!(runtime.take_decision().is_none());
+        let turn = run_turn(&mut runtime);
+        assert_eq!(turn.output, "no tool call");
+        assert!(matches!(turn.report, TurnReport::Missing));
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), "x");
         std::fs::write(&pi, format!("#!/bin/sh\ncat > /dev/null\nprintf x >> '{}'\nprintf '{{\"loop_complete\":true,\"outcome\":\"approved\",\"summary\":\"wrong\"}}' > \"$BATON_PI_OUTCOME_FILE\"\n", calls.display())).unwrap();
-        runtime
-            .execute_pipeline_step(root.path(), &agent, "task", &allowed, &|| false)
-            .unwrap();
-        assert!(runtime.take_decision().is_none());
-        assert_eq!(
-            runtime.take_report_error().as_deref(),
-            Some("Outcome is not configured for this pipeline step")
-        );
+        assert!(matches!(
+            run_turn(&mut runtime).report,
+            TurnReport::Invalid(error) if error == "Outcome is not configured for this pipeline step"
+        ));
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), "xx");
         std::fs::write(
             &pi,
@@ -1180,40 +1158,8 @@ exit 0
         assert!(error.contains("does not support"));
     }
 
-    #[tokio::test]
-    async fn missing_and_incompatible_credentials_report_clear_errors() {
-        use baton_core::domain::credentials::{Credential, CredentialStatus, CredentialType};
-        let root = tempfile::tempdir().unwrap();
-        let repository = Arc::new(FilesystemCredentialRepository::new(
-            root.path().join("vault"),
-        ));
-        let mut runtime =
-            ConfiguredRuntime::new(repository.clone(), root.path().join("vault"), vec![]);
-        let agent: Agent = serde_json::from_value(serde_json::json!({"id":"agent", "systemPrompt":"test", "provider":"rig", "model":"openai/gpt-4.1", "credentialId":"shared", "skillIds":[]})).unwrap();
-        let error = runtime.execute(root.path(), &agent, "test").unwrap_err();
-        assert!(
-            error.contains("shared") && error.contains("unavailable"),
-            "{error}"
-        );
-        let credential = Credential {
-            id: "shared".into(),
-            name: "shared".into(),
-            credential_type: CredentialType::new("ollama_api_key").unwrap(),
-            configuration: Default::default(),
-            created_at: 0,
-            updated_at: 0,
-            status: CredentialStatus::Available,
-        };
-        repository
-            .save(&credential, Some("local-secret"))
-            .await
-            .unwrap();
-        let error = runtime.execute(root.path(), &agent, "test").unwrap_err();
-        assert!(error.contains("openai_api_key"), "{error}");
-    }
-
     #[test]
-    fn pipeline_runtime_holds_and_releases_credential_lease() {
+    fn pipeline_runtime_rejects_legacy_rig_before_execution() {
         let root = tempfile::tempdir().unwrap();
         let repository = Arc::new(FilesystemCredentialRepository::new(
             root.path().join("vault"),
@@ -1228,10 +1174,10 @@ exit 0
             "agents": [{"id":"agent","systemPrompt":"test","credentialId":"selected","skillIds":[]}],
             "pipelines": [{"id":"pipeline","steps":[{"id":"step","name":"Step","type":"agent","agentId":"agent","transitions":[{"outcome":"completed","to":null}]}]}]
         }"#).unwrap();
-        let runtime = factory.create(&config, "pipeline").unwrap();
-        assert!(repository.acquire_delete_lease("selected").is_err());
-        assert!(repository.acquire_delete_lease("other").is_ok());
-        drop(runtime);
-        assert!(repository.acquire_delete_lease("selected").is_ok());
+        let error = factory.create(&config, "pipeline").err().unwrap();
+        assert!(
+            error.contains("Change agent \"agent\" to Pi CLI"),
+            "{error}"
+        );
     }
 }

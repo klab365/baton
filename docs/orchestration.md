@@ -1,12 +1,12 @@
 # Runtime orchestration
 
-Baton owns pipeline routing, worktrees, human decisions and durable state. `AgentRuntime` is the generic outbound port; adapters live in `baton-adapters`. Each agent directly selects its runtime kind, provider/model, and (where required) a credential ID. Pipeline steps select only an agent or a human decision.
+Baton owns pipeline routing, worktrees, human decisions and durable state. `AgentRuntime` is the generic outbound port; adapters live in `baton-adapters`. Each agent selects its runtime and may override its default model. Pipeline steps select only an agent or a human decision.
 
 ## Agent runtime configuration
 
-Agents are configured in the **Agents** UI. Provider/model and credential are separate choices: credentials are reusable local records, while each agent selects the model it uses. Only credential IDs are stored in `.baton/agents/`; secret material and refreshable auth records remain in the local vault. The selected credential type must match the provider integration.
+Agents are configured in the **Agents** UI. The runtime owns provider authentication; Baton does not need the provider's credentials. Leave the model unset to use the runtime's default.
 
-The embedded runtime is `rig`. `fake` is a deterministic offline runtime intended for tests; it is explicitly selected and returns `agentId: input` without contacting a model.
+The managed coding-agent runtime is `pi`, which executes the local Pi CLI through the turn contract. `fake` is a deterministic offline runtime intended for tests; it is explicitly selected and returns `agentId: input` without contacting a model.
 
 Schema-v6 runtime profiles are migrated to direct agent settings on read. A profile shared by multiple agents is copied to each of them and then removed from the v7 configuration.
 

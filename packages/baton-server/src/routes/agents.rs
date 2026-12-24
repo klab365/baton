@@ -1,4 +1,4 @@
-use crate::api::dto::Agent as AgentDto;
+use crate::api::dto::{Agent as AgentDto, RuntimeModel};
 use crate::{ApiError, AppState, StatusCode};
 use axum::{
     Json, Router,
@@ -6,7 +6,7 @@ use axum::{
     routing::get,
 };
 use baton_core::features::agents::AgentError;
-use baton_core::features::agents::{ListAgents, MutateAgent, Mutation};
+use baton_core::features::agents::{ListAgents, ListPiModels, MutateAgent, Mutation};
 use serde::Deserialize;
 
 impl From<AgentError> for ApiError {
@@ -28,6 +28,13 @@ async fn list(State(state): State<AppState>) -> Result<Json<serde_json::Value>, 
         "agents": snapshot.config.agents.into_iter().map(AgentDto::from).collect::<Vec<_>>(),
         "skills": state.mediator.send(baton_core::features::skills::ListSkills).await?,
     })))
+}
+
+async fn list_pi_models(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<RuntimeModel>>, ApiError> {
+    let models = state.mediator.send(ListPiModels).await?;
+    Ok(Json(models.into_iter().map(RuntimeModel::from).collect()))
 }
 
 #[derive(Deserialize)]
@@ -83,6 +90,7 @@ async fn delete(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/agents", get(list).post(create))
+        .route("/api/agents/pi/models", get(list_pi_models))
         .route(
             "/api/agents/{id}",
             axum::routing::put(update).delete(delete),

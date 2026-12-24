@@ -203,10 +203,104 @@ pub enum RuntimeObservation {
     Usage(Box<crate::domain::pipeline::ModelUsage>),
 }
 
+/// The current managed runtimes scope conversations to a Baton run and agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnSession {
+    ResumeIfAvailable,
+    ResumeRequired,
+}
+
+pub struct TurnRequest<'a> {
+    pub worktree: &'a std::path::Path,
+    pub agent: &'a Agent,
+    pub prompt: &'a str,
+    pub allowed_outcomes: &'a [Outcome],
+    pub session: TurnSession,
+}
+
+#[derive(Debug)]
+pub enum TurnReport {
+    Reported(AgentDecision),
+    Missing,
+    Invalid(String),
+}
+
+#[derive(Debug)]
+pub struct TurnResult {
+    pub output: String,
+    pub report: TurnReport,
+    pub usage: Option<crate::domain::pipeline::ModelUsage>,
+}
+
+#[derive(Debug)]
+pub enum RuntimeError {
+    Cancelled,
+    SessionUnavailable,
+    Failed(String),
+}
+
+impl std::fmt::Display for RuntimeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => formatter.write_str("Run cancelled"),
+            Self::SessionUnavailable => {
+                formatter.write_str("Runtime does not support resuming this agent's session")
+            }
+            Self::Failed(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for RuntimeError {}
+
 /// Executes one pipeline agent step. Interactive runtimes expose Baton’s
 /// outcome control tool; deterministic runtimes may synthesize the decision.
 /// The core validates all submitted decisions before applying transitions.
 pub trait AgentRuntime: Send {
+    /// Executes one turn. The caller owns iteration, validation and transitions.
+    /// Existing runtimes use this bridge until they implement the turn contract directly.
+    fn run_turn(
+        &mut self,
+        request: TurnRequest<'_>,
+        cancelled: &dyn Fn() -> bool,
+        observer: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+    ) -> Result<TurnResult, RuntimeError> {
+        if cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
+        let history_required = request.session == TurnSession::ResumeRequired;
+        if history_required && !self.supports_session_resumption(request.agent) {
+            return Err(RuntimeError::SessionUnavailable);
+        }
+        self.set_history_required(history_required);
+        let output = self
+            .execute_pipeline_step_observing(
+                request.worktree,
+                request.agent,
+                request.prompt,
+                request.allowed_outcomes,
+                cancelled,
+                observer,
+            )
+            .map_err(|error| {
+                if cancelled() {
+                    RuntimeError::Cancelled
+                } else {
+                    RuntimeError::Failed(error)
+                }
+            })?;
+        let report = match (self.take_report_error(), self.take_decision()) {
+            (Some(error), _) => TurnReport::Invalid(error),
+            (None, Some(decision)) => TurnReport::Reported(decision),
+            (None, None) => TurnReport::Missing,
+        };
+        Ok(TurnResult {
+            output,
+            report,
+            usage: self.take_usage(),
+        })
+    }
+
     /// Whether this runtime can resume this agent's conversation within a run.
     /// Implementations must report support explicitly; unsupported runtimes must
     /// not be treated as having retained conversation history.
@@ -322,7 +416,12 @@ pub trait AgentRuntime: Send {
 }
 
 /// Constructs an agent runtime for a snapshotted pipeline configuration.
+#[async_trait::async_trait]
 pub trait AgentRuntimeFactory: Send + Sync {
+    async fn list_pi_models(&self) -> Result<Vec<RuntimeModel>, String> {
+        Err("Pi model discovery is not available".into())
+    }
+
     fn create(
         &self,
         config: &ProjectConfig,
