@@ -99,10 +99,7 @@ fn mark_usage_incomplete(
 
 enum StepFailure {
     Runtime(String),
-    InvalidOutcome {
-        message: String,
-        trace: Vec<baton_core::domain::pipeline::RunTraceEntry>,
-    },
+    InvalidOutcome(String),
 }
 impl From<String> for StepFailure {
     fn from(error: String) -> Self {
@@ -220,7 +217,6 @@ impl WorkApplication {
                             step_id: step.id.clone(),
                             attempt,
                             input: String::new(),
-                            trace: vec![],
                             failure: WorkFailure::InvalidHandoff,
                             failure_detail: None,
                         })
@@ -233,14 +229,9 @@ impl WorkApplication {
                 );
                 let recorded_input = input.clone();
                 let setup = (|| {
-                    let store =
-                        baton_adapters::credentials::FilesystemCredentialRepository::for_project(
-                            &self.workspace,
-                        )?;
-                    let auth_root = store.root_path().to_path_buf();
+                    let auth_root = baton_adapters::storage::project_directory(&self.workspace)?;
                     let factory = baton_adapters::runtime::ConfiguredRuntimeFactory {
                         project_dir: self.workspace.clone(),
-                        credentials: Arc::new(store),
                         auth_root,
                     };
                     let mut runtime = factory.create(config, &run.pipeline_id)?;
@@ -254,7 +245,10 @@ impl WorkApplication {
                 })();
                 let mut runtime = match setup {
                     Ok(runtime) => runtime,
-                    Err(_) => {
+                    Err(error) => {
+                        let migration = error
+                            .starts_with("Rig execution was removed.")
+                            .then_some(error);
                         self.mediator
                             .send(FailWork {
                                 id: id.clone(),
@@ -262,24 +256,23 @@ impl WorkApplication {
                                 step_id: step.id.clone(),
                                 attempt,
                                 input: recorded_input,
-                                trace: vec![],
                                 failure: WorkFailure::Runtime,
-                                failure_detail: None,
+                                failure_detail: migration.clone(),
                             })
                             .await?;
-                        return Err(WorkFailure::Runtime.message().into());
+                        return Err(
+                            migration.unwrap_or_else(|| WorkFailure::Runtime.message().into())
+                        );
                     }
                 };
-                let history_unavailable = if let Some(agent) = &agent {
-                    let required = run
-                        .session
+                let history_required = if let Some(agent) = &agent {
+                    run.session
                         .as_ref()
                         .is_some_and(|session| session.conversation_agents.contains(&agent.id))
-                        || run.steps.iter().any(|attempt| {
-                            attempt.agent_id == agent.id && attempt.output.is_some()
-                        });
-                    runtime.set_history_required(required);
-                    required && !runtime.supports_session_resumption(agent)
+                        || run
+                            .steps
+                            .iter()
+                            .any(|attempt| attempt.agent_id == agent.id && attempt.output.is_some())
                 } else {
                     false
                 };
@@ -311,14 +304,10 @@ impl WorkApplication {
                 let execution_step = step.clone();
                 let loop_input = recorded_input.clone();
                 let execution = tokio::task::spawn_blocking(move || -> Result<_, StepFailure> {
-                    let cancelled = || {
-                        repository
-                            .load(&cancellation_id)
-                            .map(|run| {
-                                run.status == baton_core::domain::pipeline::Status::Cancelled
-                            })
-                            .unwrap_or(true)
-                    };
+                    let cancelled = baton_core::features::pipeline_engine::cancellation_probe(
+                        &repository,
+                        cancellation_id.clone(),
+                    );
                     if let Some(command) = command {
                         let result =
                             runtime.execute_shell(&workspace, &command, timeout, &cancelled)?;
@@ -339,10 +328,10 @@ impl WorkApplication {
                                 "Shell handoff exceeds 16384 bytes".into(),
                             ));
                         }
-                        return Ok((outcome, summary, None, vec![], None));
+                        return Ok((outcome, summary, None, None));
                     }
                     let agent = agent.ok_or("Current step has no configured agent")?;
-                    if history_unavailable {
+                    if history_required && !runtime.supports_session_resumption(&agent) {
                         return Err(StepFailure::Runtime(
                             "Runtime does not support resuming this agent's session".into(),
                         ));
@@ -408,7 +397,6 @@ impl WorkApplication {
                     let mut runtime_input = input.clone();
                     let mut report_retries = 0;
                     let mut loop_iterations = 0;
-                    let mut trace = Vec::new();
                     loop {
                         if loop_iterations >= execution_step.max_attempts.unwrap_or(100) as usize {
                             return Err(StepFailure::Runtime(format!("Agent did not complete within {} iterations", loop_iterations)));
@@ -422,15 +410,20 @@ impl WorkApplication {
                                 content: format!("Ralph loop {loop_iterations}/{}", execution_step.max_attempts.unwrap_or(100)),
                             },
                         ))?;
-                        let output = runtime.execute_pipeline_step_observing(
-                            &workspace,
-                            &agent,
-                            &runtime_input,
-                            &allowed,
+                        use baton_core::ports::runtime::{TurnReport, TurnRequest, TurnSession};
+                        let turn = runtime.run_turn(
+                            TurnRequest {
+                                worktree: &workspace,
+                                agent: &agent,
+                                prompt: &runtime_input,
+                                allowed_outcomes: &allowed,
+                                session: if history_required { TurnSession::ResumeRequired } else { TurnSession::ResumeIfAvailable },
+                            },
                             &cancelled,
                             &mut observer,
-                        )?;
-                        match runtime.take_usage() {
+                        ).map_err(|error| StepFailure::Runtime(error.to_string()))?;
+                        let output = turn.output;
+                        match turn.usage {
                             Some(next) => {
                                 let previous = usage.borrow_mut().take();
                                 *usage.borrow_mut() = Some(match previous {
@@ -441,9 +434,11 @@ impl WorkApplication {
                             }
                             None => usage_incomplete = true,
                         }
-                        trace.extend(runtime.take_trace());
-                        let report_error = runtime.take_report_error();
-                        let decision = runtime.take_decision();
+                        let (decision, report_error) = match turn.report {
+                            TurnReport::Reported(decision) => (Some(decision), None),
+                            TurnReport::Missing => (None, None),
+                            TurnReport::Invalid(error) => (None, Some(error)),
+                        };
                         if decision.as_ref().is_some_and(|decision| !decision.loop_complete) {
                             runtime_input = format!("{loop_input}\n\nPrevious iteration result:\n{output}\n\nContinue working and call report_outcome with loop_complete=true only when complete.");
                             continue;
@@ -463,7 +458,7 @@ impl WorkApplication {
                                         usage
                                     }
                                 });
-                                break Ok((outcome, summary, structured_handoff, trace, usage));
+                                break Ok((outcome, summary, structured_handoff, usage));
                             }
                             Err(error) if report_retries < 2 => {
                                 report_retries += 1;
@@ -473,10 +468,7 @@ impl WorkApplication {
                                     );
                             }
                             Err(error) => {
-                                break Err(StepFailure::InvalidOutcome {
-                                    message: error,
-                                    trace,
-                                });
+                                break Err(StepFailure::InvalidOutcome(error));
                             }
                         }
                     }
@@ -495,11 +487,11 @@ impl WorkApplication {
                     return serde_json::to_value(WorkProgress::from(current))
                         .map_err(|e| e.to_string());
                 }
-                let (outcome, summary, structured_handoff, trace, usage) = match execution
+                let (outcome, summary, structured_handoff, usage) = match execution
                     .and_then(|result| result)
                 {
                     Ok(result) => result,
-                    Err(StepFailure::InvalidOutcome { message, trace }) => {
+                    Err(StepFailure::InvalidOutcome(message)) => {
                         self.mediator
                             .send(FailWork {
                                 id: id.clone(),
@@ -507,7 +499,6 @@ impl WorkApplication {
                                 step_id: step.id.clone(),
                                 attempt,
                                 input: recorded_input,
-                                trace,
                                 failure: WorkFailure::InvalidOutcome,
                                 failure_detail: None,
                             })
@@ -550,7 +541,6 @@ impl WorkApplication {
                                 step_id: step.id.clone(),
                                 attempt,
                                 input: recorded_input,
-                                trace: vec![],
                                 failure,
                                 failure_detail: step
                                     .command()
@@ -577,7 +567,6 @@ impl WorkApplication {
                                 usage: usage.map(Box::new),
                             },
                             input: Some(recorded_input),
-                            trace,
                         })
                         .await?,
                 ));
@@ -616,7 +605,6 @@ impl WorkApplication {
                             id,
                             result,
                             input: None,
-                            trace: vec![],
                         })
                         .await?,
                 ))

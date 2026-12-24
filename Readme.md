@@ -31,13 +31,13 @@ cd /path/to/project
 baton
 ```
 
-On first launch Baton creates `.baton/` and initializes the project configuration automatically. Open <http://127.0.0.1:5173> for the embedded UI. `BATON_HOST` may only resolve to loopback addresses; external binding is not supported. Baton has no authentication and must not be exposed through a reverse proxy. `BATON_PORT` changes the starting port. If it is occupied, Baton uses the next available port and prints the address. Configure credentials and agents, create a pipeline, then create and start a task. Follow the [Software Factory getting started guide](docs/getting-started.md) for a complete example. The `fake` runtime is available for offline testing. Agent execution requires Git; real model execution also requires a compatible provider credential.
+On first launch Baton creates `.baton/` and initializes the project configuration automatically. Open <http://127.0.0.1:5173> for the embedded UI. `BATON_HOST` may only resolve to loopback addresses; external binding is not supported. Baton has no authentication and must not be exposed through a reverse proxy. `BATON_PORT` changes the starting port. If it is occupied, Baton uses the next available port and prints the address. For managed model execution, sign in directly in Pi, then configure agents, create a pipeline, and start a task. Follow the [Software Factory getting started guide](docs/getting-started.md) for a complete example. The `fake` runtime is available for offline testing. Agent execution requires Git; managed model execution also requires the Pi CLI on Baton's PATH.
 
 A worktree is **not a sandbox**: agents may run commands with the permissions of the Baton process. Use a container, VM or dedicated OS user for stronger isolation. Task prompts and run data are local and can be sensitive.
 
 Pipeline shell steps run their configured `sh -c` command in the task worktree, with the Baton process's permissions (not in a sandbox). They stop on cancellation and time out after 300 seconds by default; set `timeoutSeconds` per shell step (1–86400 seconds) to change the limit. Exit code 0 produces `completed`; all other exit statuses and timeouts produce `failed`. Configure transitions for those outcomes to route results; without a matching route, failures stop the run. The exit status and bounded stdout/stderr are passed to later steps. Shell steps do not create commits and are not supported in external `baton work` sessions.
 
-Agents can be configured with an explicit allowed tool list in the Agents UI. An omitted list preserves the default tools; an empty list disables all agent work tools. Baton automatically injects the required `report_outcome` control tool into every Rig/Pi agent execution; it is not configurable. Disabling `write` and `edit` does not prevent changes if `shell` is enabled: shell commands can modify files and access resources outside the worktree.
+Agents can be configured with an explicit allowed tool list in the Agents UI. An omitted list preserves the default tools; an empty list disables all agent work tools. Baton automatically injects the required `report_outcome` control tool into every Pi agent execution; it is not configurable. Rig execution has been removed: open any existing Rig agent in Agents, select Pi CLI, and choose a Pi model or use Pi's default before running its pipeline. Disabling `write` and `edit` does not prevent changes if `shell` is enabled: shell commands can modify files and access resources outside the worktree.
 
 ## Set up with a coding agent
 
@@ -89,7 +89,7 @@ mise run build
 - [Pipelines](docs/pipelines.md) and [workflow transitions](docs/workflow-transitions.md)
 - [Tasks](docs/tasks.md) and [runtime orchestration](docs/orchestration.md)
 - [Work in an existing Pi, Claude Code or Codex session](docs/session-work.md) — stepwise `baton run` commands (`baton work` compatibility alias)
-- [Skills](docs/skills.md) and [provider credentials](docs/local-provider-storage.md)
+- [Skills](docs/skills.md) and [runtime authentication](docs/local-provider-storage.md)
 - [Release process](docs/releases.md)
 
 Baton currently runs agents locally; remote execution targets are not implemented.

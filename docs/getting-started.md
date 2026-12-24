@@ -2,7 +2,7 @@
 
 This guide builds a small pipeline with planning, implementation, independent review, human approval and a commit. The complete example, including system prompts and transitions, is in [`examples/demo/.baton/`](../examples/demo/.baton/); its skills are in [`examples/demo/.agents/skills/`](../examples/demo/.agents/skills/).
 
-The example is a reference, not a portable configuration: its provider, model and credential IDs are local examples. Do not copy its credential IDs into your project. Choose models and credentials available in your own environment.
+The example uses Pi's configured default model. Sign in and configure that default in your local Pi installation, or select an available model for each agent.
 
 ## 1. Start a project
 
@@ -14,7 +14,7 @@ baton /path/to/project
 
 On first launch, accept the terminal initialization prompt, or open <http://127.0.0.1:5173> and choose **Set up project**. This initializes an empty configuration; Baton does not automatically create the example pipeline or download skills. Set `BATON_PORT` if needed.
 
-In **Settings**, add credentials for the providers you intend to use. Secrets stay in the local credential vault. Baton does not automatically read or inject a worktree `AGENTS.md`; put required instructions in the agent prompt, pipeline prompt or an assigned skill. See [runtime orchestration](orchestration.md).
+Install Pi on the machine running Baton and sign in directly in Pi. Baton does not automatically read or inject a worktree `AGENTS.md`; put required instructions in the agent prompt, pipeline prompt or an assigned skill. See [runtime orchestration](orchestration.md).
 
 ## 2. Import skills
 
@@ -29,7 +29,7 @@ Review third-party instructions before using them. Skills are instructions, not 
 
 ## 3. Create agents
 
-In **Agents → Create agent**, create these agents. For each one, select Rig, a compatible credential and a model available to you. Copy the corresponding agent text from the [example agents](../examples/demo/.baton/agents/), adapting it to your project. Instructions define reusable agent behavior; each agent pipeline step can add its own task-specific prompt. Assign the skills below:
+In **Agents → Create agent**, create these agents. For each one, select Pi CLI and keep Pi's default model or choose another available model. Copy the corresponding agent text from the [example agents](../examples/demo/.baton/agents/), adapting it to your project. Instructions define reusable agent behavior; each agent pipeline step can add its own task-specific prompt. Assign the skills below:
 
 | Agent ID            | Responsibility                                     | Skills                                                     |
 | ------------------- | -------------------------------------------------- | ---------------------------------------------------------- |
@@ -53,7 +53,7 @@ In **Pipelines → Create pipeline**, add the steps in this order, then configur
 | `commit`   | `factory-committer` | `completed` → End; `blocked` → `help` |
 | `help`     | Human               | `responded` → `plan`; `rejected` → End |
 
-Compare your configuration with the `software-factory` pipeline in the [example](../examples/demo/.baton/pipelines/software-factory.yml). Every Rig/Pi agent step must call the automatically injected `report_outcome` tool; the example prompts instruct agents to do so. A blocked planner reports its uncertainty in its handoff and routes to human help.
+Compare your configuration with the `software-factory` pipeline in the [example](../examples/demo/.baton/pipelines/software-factory.yml). Every Pi agent step must call the automatically injected `report_outcome` tool; the example prompts instruct agents to do so. A blocked planner reports its uncertainty in its handoff and routes to human help.
 
 **Review loops have no automatic cost limit.** The global attempt limit bounds visits, and repeated identical unresolved findings can pause the run for human input; neither mechanism detects every unproductive loop. Monitor the run and cancel it if needed. Human approval does not merge or push the branch. A final human `rejected` transition ends the run as failed. See [workflow transitions](workflow-transitions.md) and the [user guide](user-guide.md).
 

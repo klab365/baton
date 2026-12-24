@@ -12,17 +12,10 @@ import MultilineInput from "../../components/MultilineInput.svelte";
 import PageHeader from "../../components/PageHeader.svelte";
 import ResourceSelect from "../../components/ResourceSelect.svelte";
 import type { Agent } from "../../lib/generated/Agent";
+import type { RuntimeModel } from "../../lib/generated/RuntimeModel";
 
 const tools = ["read", "list", "search", "shell", "write", "edit"];
 
-type Credential = {
-	id: string;
-	name: string;
-	credentialType: string;
-	status: string;
-};
-type CredentialType = { id: string; label: string; provider: string | null };
-type ModelOption = { id: string; label: string };
 type Configuration = {
 	revision: string;
 	agents: Agent[];
@@ -30,17 +23,6 @@ type Configuration = {
 };
 let { data } = $props();
 const config = $derived(data.configuration as Configuration | null);
-const availableCredentials = $derived(
-	(data.credentials as Credential[])
-		.filter(
-			(credential) =>
-				credential.status === "available" &&
-				(data.credentialTypes as CredentialType[]).some(
-					(type) => type.id === credential.credentialType && type.provider,
-				),
-		)
-		.map((credential) => ({ id: credential.id, name: credential.name })),
-);
 let draft = $state<Agent | null>(null);
 let revision = $state("");
 let editing = $state(false);
@@ -50,9 +32,20 @@ let message = $state("");
 let messageTimer: ReturnType<typeof setTimeout> | undefined;
 onDestroy(() => clearTimeout(messageTimer));
 let deleting = $state(false);
-let models = $state<ModelOption[]>([]);
-let modelsLoading = $state(false);
-let modelsError = $state("");
+const piDefault = "runtime-default";
+let piModels = $state<RuntimeModel[]>([]);
+let piModelsLoading = $state(false);
+let piModelsError = $state("");
+const piModelItems = $derived.by(() => {
+	const ids = new Set(
+		piModels.map(({ provider, model }) => `${provider}/${model}`),
+	);
+	if (draft?.provider === "pi" && draft.model) ids.add(draft.model);
+	return [
+		{ id: piDefault, name: "Pi default" },
+		...Array.from(ids, (id) => ({ id })),
+	];
+});
 
 function open(agent?: Agent) {
 	if (!config || busy) return;
@@ -67,7 +60,7 @@ function open(agent?: Agent) {
 		: {
 				id: crypto.randomUUID(),
 				instructions: "",
-				provider: "rig",
+				provider: "pi",
 				model: null,
 				credentialId: null,
 				skillIds: [],
@@ -77,46 +70,32 @@ function open(agent?: Agent) {
 	editing = Boolean(agent);
 	error = "";
 	message = "";
-	models = [];
-	modelsError = "";
-	if (draft.credentialId) void loadModels(draft.credentialId);
+	if (draft.provider === "pi") void loadPiModels();
 }
-async function loadModels(credentialId: string) {
-	modelsLoading = true;
-	modelsError = "";
-	models = [];
-	try {
-		const response = await fetch(
-			`/api/credentials/${encodeURIComponent(credentialId)}/models`,
-		);
-		if (response.status === 404)
-			throw new Error(
-				`Credential "${credentialId}" was not found locally. Create it in Settings or select another credential.`,
-			);
-		if (!response.ok)
-			throw new Error((await response.json()).error ?? "Could not list models");
-		models = await response.json();
-		if (
-			draft?.credentialId === credentialId &&
-			draft.model &&
-			!models.some(
-				(model) => model.id === draft?.model?.split("/").slice(1).join("/"),
-			)
-		)
-			draft.model = null;
-	} catch (cause) {
-		modelsError =
-			cause instanceof Error ? cause.message : "Could not list models";
-	} finally {
-		modelsLoading = false;
-	}
-}
-async function selectCredential(credentialId: string) {
-	if (!draft) return;
-	draft.credentialId = credentialId || null;
+function selectRuntime(provider: Agent["provider"]) {
+	if (!draft || draft.provider === provider) return;
+	draft.provider = provider;
+	draft.credentialId = null;
 	draft.model = null;
-	if (credentialId) await loadModels(credentialId);
-	else models = [];
+	if (provider === "pi") void loadPiModels();
+}
+async function loadPiModels() {
+	if (piModelsLoading) return;
+	piModelsLoading = true;
+	piModelsError = "";
+	try {
+		const response = await fetch("/api/agents/pi/models");
+		if (!response.ok)
+			throw new Error(
+				(await response.json()).error ?? "Could not list Pi models",
+			);
+		piModels = await response.json();
+	} catch (cause) {
+		piModelsError =
+			cause instanceof Error ? cause.message : "Could not list Pi models";
+	} finally {
+		piModelsLoading = false;
+	}
 }
 async function save(remove = false) {
 	if (!draft) return;
@@ -180,17 +159,28 @@ async function save(remove = false) {
 					<div class="editor-header"><div><span class="eyebrow">{editing ? "Editing agent" : "New agent"}</span>{#if !editing}<h2>{draft.id || "Untitled agent"}</h2>{/if}</div><div><Button variant="secondary" disabled={busy} onclick={() => { draft = null; error = ""; }}>Cancel</Button> <Button type="submit" loading={busy}>Save agent</Button></div></div>
 					<section class="form-section" aria-labelledby="agent-runtime-heading"><header><span class="eyebrow">Runtime</span><h3 id="agent-runtime-heading">Identity and model</h3></header><div class="form-grid">
 						<div class="agent-id-field"><Field label="Agent ID" for="agent-id" required hint="IDs cannot be changed after creation.">{#snippet children({ describedBy })}<input id="agent-id" bind:value={draft!.id} required disabled={busy || editing} aria-describedby={describedBy} />{/snippet}</Field></div>
-						<Field label="Runtime" for="agent-provider" required hint="Pi uses its local CLI authentication and does not use a Baton credential.">{#snippet children({ describedBy })}<ResourceSelect id="agent-provider" value={draft!.provider} items={[{ id: "rig", name: "Rig" }, { id: "pi", name: "Pi CLI" }, { id: "fake", name: "Fake" }]} placeholder="Select runtime" label="Agent runtime" {describedBy} disabled={busy} onValueChange={(provider) => { if (draft) { draft.provider = provider as Agent["provider"]; if (provider === "pi" || provider === "fake") { draft.credentialId = null; draft.model = null; } } }} />{/snippet}</Field>
-						{#if draft.provider === "rig"}<div class="credential-field"><Field label="Credential" for="agent-credential" required hint="Credentials are managed in Settings and can be reused by agents.">{#snippet children({ describedBy, invalid })}<ResourceSelect id="agent-credential" value={draft!.credentialId ?? ""} items={availableCredentials} placeholder="Select a credential" label="Available credentials" {describedBy} {invalid} required disabled={busy} onValueChange={(credentialId) => void selectCredential(credentialId)} />{/snippet}</Field></div>
-						<Field label="Model" for="agent-model" required hint="Available models are loaded from the provider.">{#snippet children({ describedBy, invalid })}<ResourceSelect id="agent-model" value={draft!.model?.split("/").slice(1).join("/") ?? ""} onValueChange={(model) => { if (draft) { const credential = (data.credentials as Credential[]).find((item) => item.id === draft?.credentialId); const type = (data.credentialTypes as CredentialType[]).find((item) => item.id === credential?.credentialType); draft.model = type?.provider && model ? `${type.provider}/${model}` : null; } }} items={models.map((model) => ({ id: model.id, name: model.label }))} placeholder={modelsLoading ? "Loading models…" : "Select a model"} label="Available models" {describedBy} {invalid} required disabled={busy || modelsLoading || !draft!.credentialId} />{#if modelsError}<small role="alert" class="status-error">{modelsError}</small>{/if}{/snippet}</Field>
-					{:else if draft.provider === "pi"}<Field label="Pi model" for="pi-model" hint="Optional Pi model ID, such as provider/model-id; leave blank to use Pi's configured default.">{#snippet children({ describedBy })}<input id="pi-model" bind:value={draft!.model} disabled={busy} aria-describedby={describedBy} />{/snippet}</Field>{/if}
-					<Field label="Thinking level" for="agent-thinking-level" hint="Pi forwards the selected level to its CLI. Rig accepts levels verified by its model catalog; unsupported levels/models are rejected when the agent runs. Fake runtime does not support thinking levels.">{#snippet children({ describedBy })}<ResourceSelect id="agent-thinking-level" value={draft!.thinkingLevel ?? "unset"} items={[{ id: "unset", name: "Runtime default" }, ...["off", "minimal", "low", "medium", "high", "xhigh", "max"].map((id) => ({ id, name: id }))]} placeholder="Runtime default" label="Agent thinking level" {describedBy} disabled={busy} onValueChange={(value) => { if (draft) { if (value === "unset") delete draft.thinkingLevel; else draft.thinkingLevel = value as NonNullable<Agent["thinkingLevel"]>; } }} />{/snippet}</Field>
+						<Field label="Runtime" for="agent-provider" required hint="Pi uses its local CLI authentication and does not use a Baton credential.">{#snippet children({ describedBy })}<ResourceSelect id="agent-provider" value={draft!.provider} items={[{ id: "pi", name: "Pi CLI" }, { id: "fake", name: "Fake" }]} placeholder="Select runtime" label="Agent runtime" {describedBy} disabled={busy} onValueChange={(provider) => selectRuntime(provider as Agent["provider"])} />{/snippet}</Field>
+					{#if draft.provider === "rig"}
+						<p class="status-error">Rig is no longer supported. Select Pi CLI to migrate this agent.</p>
+					{:else if draft.provider === "pi"}
+						<Field label="Pi model" for="pi-model" hint="Models come from the local Pi CLI. Pi default uses its configured model.">
+							{#snippet children({ describedBy })}
+								{#if piModelsError}
+									<input id="pi-model" bind:value={draft!.model} placeholder="provider/model-id (optional)" disabled={busy} aria-describedby={describedBy} />
+									<small role="alert" class="status-error">{piModelsError}</small>
+								{:else}
+									<ResourceSelect id="pi-model" value={piModelsLoading ? undefined : draft!.model ?? piDefault} items={piModelItems} placeholder="Loading Pi models…" label="Available Pi models" {describedBy} showId={false} disabled={busy || piModelsLoading} onValueChange={(model) => { if (draft?.provider === "pi") draft.model = model === piDefault ? null : model; }} />
+								{/if}
+							{/snippet}
+						</Field>
+					{/if}
+					<Field label="Thinking level" for="agent-thinking-level" hint="Pi forwards the selected level to its CLI. Fake runtime does not support thinking levels.">{#snippet children({ describedBy })}<ResourceSelect id="agent-thinking-level" value={draft!.thinkingLevel ?? "unset"} items={[{ id: "unset", name: "Runtime default" }, ...["off", "minimal", "low", "medium", "high", "xhigh", "max"].map((id) => ({ id, name: id }))]} placeholder="Runtime default" label="Agent thinking level" {describedBy} disabled={busy} onValueChange={(value) => { if (draft) { if (value === "unset") delete draft.thinkingLevel; else draft.thinkingLevel = value as NonNullable<Agent["thinkingLevel"]>; } }} />{/snippet}</Field>
 					</div></section>
 					<section class="form-section" aria-labelledby="agent-instructions-heading"><header><span class="eyebrow">Instructions</span><h3 id="agent-instructions-heading">Behavior</h3></header><Field label="Instructions" for="agent-prompt" required hint="Define this agent’s reusable role, scope, and response style.">{#snippet children({ describedBy })}<MultilineInput id="agent-prompt" name="instructions" bind:value={draft!.instructions} rows={6} placeholder="Describe this agent's role and behavior." disabled={busy} {describedBy} required />{/snippet}</Field>
 					</section>
 					<section class="references form-section" aria-label="Tools">
 						<AssignedResources id="agent-add-tool" title="Tools" label="Assigned tools" addLabel="Add tool" emptyMessage="No tools assigned." items={tools.map((id) => ({ id }))} selected={draft!.allowedTools ?? []} disabled={busy} onChange={(selected) => { if (draft) draft.allowedTools = selected; }} />
-						<p class="muted">Baton automatically provides the report_outcome control tool to Rig/Pi pipeline agents. Other tool selections are not a security sandbox. Shell commands can access and modify files outside the worktree, even without write or edit.</p>
+						<p class="muted">Baton automatically provides the report_outcome control tool to Pi pipeline agents. Other tool selections are not a security sandbox. Shell commands can access and modify files outside the worktree, even without write or edit.</p>
 					</section>
 					<section class="references form-section" aria-label="Skills">
 						<AssignedResources id="agent-add-skill" title="Skills" label="Assigned skills" addLabel="Add skill" emptyMessage="No skills assigned." items={config.skills} selected={draft.skillIds} disabled={busy} onChange={(selected) => { if (draft) draft.skillIds = selected; }} />

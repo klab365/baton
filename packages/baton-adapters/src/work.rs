@@ -1,7 +1,8 @@
 //! Process gates for external workers. Commands originate in explicit run configuration.
+use crate::{process::ProcessGroup, repositories::filesystem_work::work_directory};
 use baton_core::{domain::work::CheckResult, ports::work::WorkCheckRunner};
 use std::{
-    fs::{OpenOptions, create_dir_all},
+    fs::OpenOptions,
     io::{Read, Write},
     path::Path,
     process::{Command, Stdio},
@@ -77,14 +78,9 @@ fn run_shell_inner(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        process.process_group(0);
-    }
-    let mut child = process.spawn().map_err(|e| e.to_string())?;
-    let log_dir = workspace.join(".baton/work");
-    create_dir_all(&log_dir).map_err(|error| format!("Create shell log directory: {error}"))?;
+    let log_dir = work_directory(workspace)
+        .map_err(|error| format!("Create shell log directory: {error}"))?;
+    let mut child = ProcessGroup::spawn(&mut process).map_err(|e| e.to_string())?;
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -110,11 +106,7 @@ fn run_shell_inner(
                 std::thread::sleep(Duration::from_millis(20))
             }
             result => {
-                #[cfg(unix)]
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let _ = child.kill();
+                child.kill_tree();
                 let status = child.wait().map_err(|e| e.to_string())?;
                 if let Err(error) = result {
                     return Err(error.to_string());
@@ -124,10 +116,7 @@ fn run_shell_inner(
         }
     };
     // Descendants must not keep the output pipes open after the check exits.
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
+    child.kill_tree();
     let (mut bytes, stdout_truncated) = stdout
         .join()
         .map_err(|_| "Check stdout reader panicked")?
@@ -184,6 +173,11 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
             "[stdout] verify output\n"
+        );
+        // Logs may contain secrets and must never be staged by a commit agent.
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join(".baton/work/.gitignore")).unwrap(),
+            "*\n"
         );
     }
 
