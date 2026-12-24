@@ -37,9 +37,14 @@ let piModels = $state<RuntimeModel[]>([]);
 let piModelsLoading = $state(false);
 let piModelsError = $state("");
 const piModelItems = $derived.by(() => {
-	const ids = new Set(piModels.map(({ provider, model }) => `${provider}/${model}`));
+	const ids = new Set(
+		piModels.map(({ provider, model }) => `${provider}/${model}`),
+	);
 	if (draft?.provider === "pi" && draft.model) ids.add(draft.model);
-	return [{ id: piDefault, name: "Pi default" }, ...Array.from(ids, (id) => ({ id }))];
+	return [
+		{ id: piDefault, name: "Pi default" },
+		...Array.from(ids, (id) => ({ id })),
+	];
 });
 
 function open(agent?: Agent) {
@@ -80,10 +85,14 @@ async function loadPiModels() {
 	piModelsError = "";
 	try {
 		const response = await fetch("/api/agents/pi/models");
-		if (!response.ok) throw new Error((await response.json()).error ?? "Could not list Pi models");
+		if (!response.ok)
+			throw new Error(
+				(await response.json()).error ?? "Could not list Pi models",
+			);
 		piModels = await response.json();
 	} catch (cause) {
-		piModelsError = cause instanceof Error ? cause.message : "Could not list Pi models";
+		piModelsError =
+			cause instanceof Error ? cause.message : "Could not list Pi models";
 	} finally {
 		piModelsLoading = false;
 	}

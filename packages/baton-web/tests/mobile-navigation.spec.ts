@@ -31,6 +31,11 @@ test("mobile navigation shows every destination without horizontal scrolling", a
 	]) {
 		await expect(nav.getByRole("link", { name })).toBeInViewport({ ratio: 1 });
 	}
-	await page.getByRole("link", { name: /runtime setup/i }).first().click();
-	await expect(page.getByRole("heading", { name: "Pi CLI setup" })).toBeVisible();
+	await page
+		.getByRole("link", { name: /runtime setup/i })
+		.first()
+		.click();
+	await expect(
+		page.getByRole("heading", { name: "Pi CLI setup" }),
+	).toBeVisible();
 });
