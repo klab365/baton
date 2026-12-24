@@ -15,9 +15,9 @@ GitHub Actions runs these checks on pull requests. Run the matching `mise` tasks
 ## Core structure
 
 - Organize `baton-core` by responsibility: `domain/` contains business models and rules, `features/` contains use cases and application commands, and `ports/` contains contracts required by the core.
-- Keep the domain independent of adapters and infrastructure. Do not add Rig, Bevy, HTTP, filesystem, or Git implementations to `baton-core`.
+- Keep the domain independent of adapters and infrastructure. Do not add Pi, Bevy, HTTP, filesystem, or Git implementations to `baton-core`.
 - Put adapter implementations in `baton-adapters`. Adapters implement core ports; the server is responsible for composing them.
-- Runtime profiles are not part of the project model; agents carry provider/model configuration and a credential ID directly. Keep secret material in the local credential vault, never in project config, snapshots, run data, logs, or version control.
+- Runtime profiles are not part of the project model; agents carry their runtime and model configuration directly. Pi owns provider authentication. Never put secret material in project config, snapshots, run data, logs, or version control.
 
 ## Mediator and commands
 
@@ -46,6 +46,6 @@ GitHub Actions runs these checks on pull requests. Run the matching `mise` tasks
 - Keep HTTP DTOs and TypeScript generation in `baton-server` (under its API/DTO code), not in `baton-core`.
 - Keep `AgentRuntime`, `AgentRuntimeFactory`, repository contracts, and worktree contracts in `baton-core` ports. Implement concrete runtimes, tools, plugins, persistence, and Git worktrees in `baton-adapters`.
 - Keep agent and pipeline behavior generic. Do not hard-code roles such as `writer` or `reviewer`; represent workflow behavior through project configuration and transitions.
-- Baton controls task/run lifecycle, pipeline transitions, and human pauses. Rig executes agents; it does not own Baton lifecycle policy.
+- Baton controls task/run lifecycle, pipeline transitions, and human pauses. The Pi CLI executes agents; it does not own Baton lifecycle policy.
 - Task runs share one persistent worktree per task; different tasks use different worktrees. A worktree is not a sandbox: shell execution is not guaranteed to stay within it.
 - The configured commit agent owns task-branch commits. Do not add automatic Baton commits or rewrite task-branch history as part of pipeline execution.
