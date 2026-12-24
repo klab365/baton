@@ -3,21 +3,29 @@ use baton_adapters::runtime::FakeRuntime;
 use baton_core::{
     domain::{
         pipeline::*,
-        project::{Agent, Outcome, Transition, parse_config},
-        runtime::RuntimeModel,
-        work::CheckResult,
+        project::{Outcome, Transition, parse_config},
     },
     features::pipeline_engine::*,
     ports::{
+        LoadError,
         runs::RunRepository,
-        runtime::{AgentDecision, AgentRuntime, MAX_HANDOFF_BYTES},
+        runtime::{
+            AgentDecision, AgentRuntime, MAX_HANDOFF_BYTES, RuntimeError, RuntimeObservation,
+            TurnReport, TurnRequest, TurnResult,
+        },
     },
 };
 use baton_server::AppState;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::PathBuf};
+
+/// Build a turn from scripted text and an optional scripted decision.
+fn turn_result(output: String, decision: Option<AgentDecision>) -> TurnResult {
+    TurnResult {
+        output,
+        report: decision.map_or(TurnReport::Missing, TurnReport::Reported),
+        usage: None,
+    }
+}
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -99,65 +107,7 @@ fn branching_handoff_is_the_complete_response_not_the_outcome_summary() {
     struct Runtime {
         calls: usize,
     }
-    impl AgentRuntime for Runtime {
-        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn set_history_required(&mut self, _: bool) {}
-        fn execute_shell(
-            &mut self,
-            _: &Path,
-            _: &str,
-            _: u32,
-            _: &dyn Fn() -> bool,
-        ) -> Result<CheckResult, String> {
-            Err("Shell execution is not configured".into())
-        }
-        fn list_models(&mut self) -> Result<Vec<RuntimeModel>, String> {
-            Err("This runtime does not expose model discovery".into())
-        }
-        fn execute_cancellable(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            if c() {
-                return Err("Run cancelled".into());
-            }
-            self.execute(d, a, i)
-        }
-        fn execute_pipeline_step(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            _: &[Outcome],
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            self.execute_cancellable(d, a, i, c)
-        }
-        fn execute_pipeline_step_observed(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            o: &[Outcome],
-            c: &dyn Fn() -> bool,
-            _: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
-        ) -> Result<String, String> {
-            self.execute_pipeline_step(d, a, i, o, c)
-        }
-        fn take_events(&mut self) -> Vec<String> {
-            Vec::new()
-        }
-        fn take_trace(&mut self) -> Vec<RunTraceEntry> {
-            Vec::new()
-        }
-        fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
-            true
-        }
+    impl Runtime {
         fn execute(
             &mut self,
             _: &std::path::Path,
@@ -183,6 +133,28 @@ fn branching_handoff_is_the_complete_response_not_the_outcome_summary() {
                     .unwrap(),
                 ),
             })
+        }
+    }
+    impl AgentRuntime for Runtime {
+        fn run_turn(
+            &mut self,
+            request: TurnRequest<'_>,
+            cancelled: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+        ) -> Result<TurnResult, RuntimeError> {
+            if cancelled() {
+                return Err(RuntimeError::Cancelled);
+            }
+            let output = self
+                .execute(request.worktree, request.agent, request.prompt)
+                .map_err(RuntimeError::Failed)?;
+            Ok(turn_result(output, self.take_decision()))
+        }
+        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
+            true
         }
     }
     let fixture = Fixture::new();
@@ -211,68 +183,7 @@ fn branching_handoff_is_the_complete_response_not_the_outcome_summary() {
 #[test]
 fn empty_and_oversized_agent_handoffs_fail_without_routing() {
     struct Runtime(String);
-    impl AgentRuntime for Runtime {
-        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn set_history_required(&mut self, _: bool) {}
-        fn execute_shell(
-            &mut self,
-            _: &Path,
-            _: &str,
-            _: u32,
-            _: &dyn Fn() -> bool,
-        ) -> Result<CheckResult, String> {
-            Err("Shell execution is not configured".into())
-        }
-        fn list_models(&mut self) -> Result<Vec<RuntimeModel>, String> {
-            Err("This runtime does not expose model discovery".into())
-        }
-        fn execute_cancellable(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            if c() {
-                return Err("Run cancelled".into());
-            }
-            self.execute(d, a, i)
-        }
-        fn execute_pipeline_step(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            _: &[Outcome],
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            self.execute_cancellable(d, a, i, c)
-        }
-        fn execute_pipeline_step_observed(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            o: &[Outcome],
-            c: &dyn Fn() -> bool,
-            _: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
-        ) -> Result<String, String> {
-            self.execute_pipeline_step(d, a, i, o, c)
-        }
-        fn take_decision(&mut self) -> Option<AgentDecision> {
-            None
-        }
-        fn take_events(&mut self) -> Vec<String> {
-            Vec::new()
-        }
-        fn take_trace(&mut self) -> Vec<RunTraceEntry> {
-            Vec::new()
-        }
-        fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
-            true
-        }
+    impl Runtime {
         fn execute(
             &mut self,
             _: &std::path::Path,
@@ -280,6 +191,28 @@ fn empty_and_oversized_agent_handoffs_fail_without_routing() {
             _: &str,
         ) -> Result<String, String> {
             Ok(self.0.clone())
+        }
+    }
+    impl AgentRuntime for Runtime {
+        fn run_turn(
+            &mut self,
+            request: TurnRequest<'_>,
+            cancelled: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+        ) -> Result<TurnResult, RuntimeError> {
+            if cancelled() {
+                return Err(RuntimeError::Cancelled);
+            }
+            let output = self
+                .execute(request.worktree, request.agent, request.prompt)
+                .map_err(RuntimeError::Failed)?;
+            Ok(turn_result(output, None))
+        }
+        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
+            true
         }
     }
     for (id, output) in [
@@ -309,76 +242,7 @@ fn assigned_skill_ids_are_forwarded_to_runtime_without_inline_context() {
     let mut config = config();
     config.agents[0].skill_ids.push("assigned".into());
     struct Inspect;
-    impl AgentRuntime for Inspect {
-        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn set_history_required(&mut self, _: bool) {}
-        fn execute_shell(
-            &mut self,
-            _: &Path,
-            _: &str,
-            _: u32,
-            _: &dyn Fn() -> bool,
-        ) -> Result<CheckResult, String> {
-            Err("Shell execution is not configured".into())
-        }
-        fn list_models(&mut self) -> Result<Vec<RuntimeModel>, String> {
-            Err("This runtime does not expose model discovery".into())
-        }
-        fn execute_cancellable(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            if c() {
-                return Err("Run cancelled".into());
-            }
-            self.execute(d, a, i)
-        }
-        fn execute_pipeline_step(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            _: &[Outcome],
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            self.execute_cancellable(d, a, i, c)
-        }
-        fn execute_pipeline_step_observed(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            o: &[Outcome],
-            c: &dyn Fn() -> bool,
-            _: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
-        ) -> Result<String, String> {
-            self.execute_pipeline_step(d, a, i, o, c)
-        }
-        fn take_decision(&mut self) -> Option<AgentDecision> {
-            Some(AgentDecision {
-                loop_complete: true,
-                outcome: Outcome::Completed,
-                summary: "done".into(),
-                structured_handoff: Some(
-                    serde_json::from_value(serde_json::json!({"version":1,"summary":"done"}))
-                        .unwrap(),
-                ),
-            })
-        }
-        fn take_events(&mut self) -> Vec<String> {
-            Vec::new()
-        }
-        fn take_trace(&mut self) -> Vec<RunTraceEntry> {
-            Vec::new()
-        }
-        fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
-            true
-        }
+    impl Inspect {
         fn execute(
             &mut self,
             _: &std::path::Path,
@@ -393,6 +257,39 @@ fn assigned_skill_ids_are_forwarded_to_runtime_without_inline_context() {
             assert!(!agent.instructions.contains("must never reach runtime"));
             assert!(!agent.instructions.contains("authorized skill body"));
             Ok("done".into())
+        }
+        fn take_decision(&mut self) -> Option<AgentDecision> {
+            Some(AgentDecision {
+                loop_complete: true,
+                outcome: Outcome::Completed,
+                summary: "done".into(),
+                structured_handoff: Some(
+                    serde_json::from_value(serde_json::json!({"version":1,"summary":"done"}))
+                        .unwrap(),
+                ),
+            })
+        }
+    }
+    impl AgentRuntime for Inspect {
+        fn run_turn(
+            &mut self,
+            request: TurnRequest<'_>,
+            cancelled: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+        ) -> Result<TurnResult, RuntimeError> {
+            if cancelled() {
+                return Err(RuntimeError::Cancelled);
+            }
+            let output = self
+                .execute(request.worktree, request.agent, request.prompt)
+                .map_err(RuntimeError::Failed)?;
+            Ok(turn_result(output, self.take_decision()))
+        }
+        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
+            true
         }
     }
     let run = start_pipeline(
@@ -431,55 +328,16 @@ fn same_agent_steps_receive_distinct_prompts_and_persist_exact_runtime_input() {
         agents: Vec<String>,
         inputs: Vec<String>,
     }
-    impl AgentRuntime for RecordingRuntime {
-        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn set_history_required(&mut self, _: bool) {}
-        fn execute_shell(
+    impl RecordingRuntime {
+        fn execute(
             &mut self,
-            _: &Path,
-            _: &str,
-            _: u32,
-            _: &dyn Fn() -> bool,
-        ) -> Result<CheckResult, String> {
-            Err("Shell execution is not configured".into())
-        }
-        fn list_models(&mut self) -> Result<Vec<RuntimeModel>, String> {
-            Err("This runtime does not expose model discovery".into())
-        }
-        fn execute_cancellable(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            c: &dyn Fn() -> bool,
+            _: &std::path::Path,
+            agent: &baton_core::domain::project::Agent,
+            input: &str,
         ) -> Result<String, String> {
-            if c() {
-                return Err("Run cancelled".into());
-            }
-            self.execute(d, a, i)
-        }
-        fn execute_pipeline_step(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            _: &[Outcome],
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            self.execute_cancellable(d, a, i, c)
-        }
-        fn execute_pipeline_step_observed(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            o: &[Outcome],
-            c: &dyn Fn() -> bool,
-            _: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
-        ) -> Result<String, String> {
-            self.execute_pipeline_step(d, a, i, o, c)
+            self.agents.push(agent.instructions.clone());
+            self.inputs.push(input.to_owned());
+            Ok("done".into())
         }
         fn take_decision(&mut self) -> Option<AgentDecision> {
             Some(AgentDecision {
@@ -492,24 +350,27 @@ fn same_agent_steps_receive_distinct_prompts_and_persist_exact_runtime_input() {
                 ),
             })
         }
-        fn take_events(&mut self) -> Vec<String> {
-            Vec::new()
+    }
+    impl AgentRuntime for RecordingRuntime {
+        fn run_turn(
+            &mut self,
+            request: TurnRequest<'_>,
+            cancelled: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+        ) -> Result<TurnResult, RuntimeError> {
+            if cancelled() {
+                return Err(RuntimeError::Cancelled);
+            }
+            let output = self
+                .execute(request.worktree, request.agent, request.prompt)
+                .map_err(RuntimeError::Failed)?;
+            Ok(turn_result(output, self.take_decision()))
         }
-        fn take_trace(&mut self) -> Vec<RunTraceEntry> {
-            Vec::new()
+        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
         }
         fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
             true
-        }
-        fn execute(
-            &mut self,
-            _: &std::path::Path,
-            agent: &baton_core::domain::project::Agent,
-            input: &str,
-        ) -> Result<String, String> {
-            self.agents.push(agent.instructions.clone());
-            self.inputs.push(input.to_owned());
-            Ok("done".into())
         }
     }
     let mut runtime = RecordingRuntime::default();
@@ -655,65 +516,7 @@ fn human_feedback_reaches_builder_after_planner_and_repository_reload() {
         calls: usize,
         decision: Option<AgentDecision>,
     }
-    impl AgentRuntime for Runtime {
-        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn set_history_required(&mut self, _: bool) {}
-        fn execute_shell(
-            &mut self,
-            _: &Path,
-            _: &str,
-            _: u32,
-            _: &dyn Fn() -> bool,
-        ) -> Result<CheckResult, String> {
-            Err("Shell execution is not configured".into())
-        }
-        fn list_models(&mut self) -> Result<Vec<RuntimeModel>, String> {
-            Err("This runtime does not expose model discovery".into())
-        }
-        fn execute_cancellable(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            if c() {
-                return Err("Run cancelled".into());
-            }
-            self.execute(d, a, i)
-        }
-        fn execute_pipeline_step(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            _: &[Outcome],
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            self.execute_cancellable(d, a, i, c)
-        }
-        fn execute_pipeline_step_observed(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            o: &[Outcome],
-            c: &dyn Fn() -> bool,
-            _: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
-        ) -> Result<String, String> {
-            self.execute_pipeline_step(d, a, i, o, c)
-        }
-        fn take_events(&mut self) -> Vec<String> {
-            Vec::new()
-        }
-        fn take_trace(&mut self) -> Vec<RunTraceEntry> {
-            Vec::new()
-        }
-        fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
-            true
-        }
+    impl Runtime {
         fn execute(
             &mut self,
             _: &std::path::Path,
@@ -759,6 +562,28 @@ fn human_feedback_reaches_builder_after_planner_and_repository_reload() {
         }
         fn take_decision(&mut self) -> Option<AgentDecision> {
             self.decision.take()
+        }
+    }
+    impl AgentRuntime for Runtime {
+        fn run_turn(
+            &mut self,
+            request: TurnRequest<'_>,
+            cancelled: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+        ) -> Result<TurnResult, RuntimeError> {
+            if cancelled() {
+                return Err(RuntimeError::Cancelled);
+            }
+            let output = self
+                .execute(request.worktree, request.agent, request.prompt)
+                .map_err(RuntimeError::Failed)?;
+            Ok(turn_result(output, self.take_decision()))
+        }
+        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
+            true
         }
     }
     let run = start_pipeline(
@@ -904,68 +729,7 @@ fn bounds_are_enforced() {
 #[test]
 fn restart_marks_interrupted_runs_failed_without_resuming() {
     struct Crash;
-    impl AgentRuntime for Crash {
-        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn set_history_required(&mut self, _: bool) {}
-        fn execute_shell(
-            &mut self,
-            _: &Path,
-            _: &str,
-            _: u32,
-            _: &dyn Fn() -> bool,
-        ) -> Result<CheckResult, String> {
-            Err("Shell execution is not configured".into())
-        }
-        fn list_models(&mut self) -> Result<Vec<RuntimeModel>, String> {
-            Err("This runtime does not expose model discovery".into())
-        }
-        fn execute_cancellable(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            if c() {
-                return Err("Run cancelled".into());
-            }
-            self.execute(d, a, i)
-        }
-        fn execute_pipeline_step(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            _: &[Outcome],
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            self.execute_cancellable(d, a, i, c)
-        }
-        fn execute_pipeline_step_observed(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            o: &[Outcome],
-            c: &dyn Fn() -> bool,
-            _: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
-        ) -> Result<String, String> {
-            self.execute_pipeline_step(d, a, i, o, c)
-        }
-        fn take_decision(&mut self) -> Option<AgentDecision> {
-            None
-        }
-        fn take_events(&mut self) -> Vec<String> {
-            Vec::new()
-        }
-        fn take_trace(&mut self) -> Vec<RunTraceEntry> {
-            Vec::new()
-        }
-        fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
-            true
-        }
+    impl Crash {
         fn execute(
             &mut self,
             _: &std::path::Path,
@@ -973,6 +737,28 @@ fn restart_marks_interrupted_runs_failed_without_resuming() {
             _: &str,
         ) -> Result<String, String> {
             panic!("process interrupted")
+        }
+    }
+    impl AgentRuntime for Crash {
+        fn run_turn(
+            &mut self,
+            request: TurnRequest<'_>,
+            cancelled: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+        ) -> Result<TurnResult, RuntimeError> {
+            if cancelled() {
+                return Err(RuntimeError::Cancelled);
+            }
+            let output = self
+                .execute(request.worktree, request.agent, request.prompt)
+                .map_err(RuntimeError::Failed)?;
+            Ok(turn_result(output, None))
+        }
+        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
+            true
         }
     }
     let fixture = Fixture::new();
@@ -1017,68 +803,7 @@ fn restart_marks_interrupted_runs_failed_without_resuming() {
 #[test]
 fn interrupted_execution_leaves_durable_running_state_without_retry() {
     struct Crash;
-    impl AgentRuntime for Crash {
-        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn set_history_required(&mut self, _: bool) {}
-        fn execute_shell(
-            &mut self,
-            _: &Path,
-            _: &str,
-            _: u32,
-            _: &dyn Fn() -> bool,
-        ) -> Result<CheckResult, String> {
-            Err("Shell execution is not configured".into())
-        }
-        fn list_models(&mut self) -> Result<Vec<RuntimeModel>, String> {
-            Err("This runtime does not expose model discovery".into())
-        }
-        fn execute_cancellable(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            if c() {
-                return Err("Run cancelled".into());
-            }
-            self.execute(d, a, i)
-        }
-        fn execute_pipeline_step(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            _: &[Outcome],
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            self.execute_cancellable(d, a, i, c)
-        }
-        fn execute_pipeline_step_observed(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            o: &[Outcome],
-            c: &dyn Fn() -> bool,
-            _: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
-        ) -> Result<String, String> {
-            self.execute_pipeline_step(d, a, i, o, c)
-        }
-        fn take_decision(&mut self) -> Option<AgentDecision> {
-            None
-        }
-        fn take_events(&mut self) -> Vec<String> {
-            Vec::new()
-        }
-        fn take_trace(&mut self) -> Vec<RunTraceEntry> {
-            Vec::new()
-        }
-        fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
-            true
-        }
+    impl Crash {
         fn execute(
             &mut self,
             _: &std::path::Path,
@@ -1086,6 +811,28 @@ fn interrupted_execution_leaves_durable_running_state_without_retry() {
             _: &str,
         ) -> Result<String, String> {
             panic!("process interrupted")
+        }
+    }
+    impl AgentRuntime for Crash {
+        fn run_turn(
+            &mut self,
+            request: TurnRequest<'_>,
+            cancelled: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+        ) -> Result<TurnResult, RuntimeError> {
+            if cancelled() {
+                return Err(RuntimeError::Cancelled);
+            }
+            let output = self
+                .execute(request.worktree, request.agent, request.prompt)
+                .map_err(RuntimeError::Failed)?;
+            Ok(turn_result(output, None))
+        }
+        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
+            true
         }
     }
     let fixture = Fixture::new();
@@ -1243,7 +990,7 @@ fn observer_retries_until_a_cancellation_transaction_is_visible() {
         &run.id,
         &cancelled,
     );
-    assert!(matches!(result, Err(error) if error.contains("cancelled")));
+    assert!(matches!(result, Err(error) if error.to_string().contains("cancelled")));
     cancel.join().unwrap();
     assert_eq!(repository.load(&run.id).unwrap().status, Status::Cancelled);
 }
@@ -1251,68 +998,7 @@ fn observer_retries_until_a_cancellation_transaction_is_visible() {
 #[test]
 fn cancelled_run_retains_its_workspace() {
     struct Cancel(FilesystemRunRepository);
-    impl AgentRuntime for Cancel {
-        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn set_history_required(&mut self, _: bool) {}
-        fn execute_shell(
-            &mut self,
-            _: &Path,
-            _: &str,
-            _: u32,
-            _: &dyn Fn() -> bool,
-        ) -> Result<CheckResult, String> {
-            Err("Shell execution is not configured".into())
-        }
-        fn list_models(&mut self) -> Result<Vec<RuntimeModel>, String> {
-            Err("This runtime does not expose model discovery".into())
-        }
-        fn execute_cancellable(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            if c() {
-                return Err("Run cancelled".into());
-            }
-            self.execute(d, a, i)
-        }
-        fn execute_pipeline_step(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            _: &[Outcome],
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            self.execute_cancellable(d, a, i, c)
-        }
-        fn execute_pipeline_step_observed(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            o: &[Outcome],
-            c: &dyn Fn() -> bool,
-            _: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
-        ) -> Result<String, String> {
-            self.execute_pipeline_step(d, a, i, o, c)
-        }
-        fn take_decision(&mut self) -> Option<AgentDecision> {
-            None
-        }
-        fn take_events(&mut self) -> Vec<String> {
-            Vec::new()
-        }
-        fn take_trace(&mut self) -> Vec<RunTraceEntry> {
-            Vec::new()
-        }
-        fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
-            true
-        }
+    impl Cancel {
         fn execute(
             &mut self,
             directory: &std::path::Path,
@@ -1325,6 +1011,28 @@ fn cancelled_run_retains_its_workspace() {
             run.status = Status::Cancelled;
             self.0.save(&run).unwrap();
             Ok("discarded".into())
+        }
+    }
+    impl AgentRuntime for Cancel {
+        fn run_turn(
+            &mut self,
+            request: TurnRequest<'_>,
+            cancelled: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+        ) -> Result<TurnResult, RuntimeError> {
+            if cancelled() {
+                return Err(RuntimeError::Cancelled);
+            }
+            let output = self
+                .execute(request.worktree, request.agent, request.prompt)
+                .map_err(RuntimeError::Failed)?;
+            Ok(turn_result(output, None))
+        }
+        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
+            true
         }
     }
     let fixture = Fixture::new();
@@ -1375,7 +1083,7 @@ fn cancellation_during_allocation_retains_identity_without_invocation() {
         fn save(&self, run: &PipelineRun) -> Result<(), String> {
             FilesystemRunRepository(self.0.clone()).save(run)
         }
-        fn load(&self, id: &str) -> Result<PipelineRun, String> {
+        fn load(&self, id: &str) -> Result<PipelineRun, LoadError> {
             FilesystemRunRepository(self.0.clone()).load(id)
         }
         fn list(&self) -> Result<Vec<PipelineRun>, String> {
@@ -1397,4 +1105,31 @@ fn cancellation_during_allocation_retains_identity_without_invocation() {
     assert!(runtime.calls.is_empty());
     assert!(run.worktree.as_ref().unwrap().path.exists());
     assert_eq!(fixture.repo().load("cancel-setup").unwrap(), run);
+}
+
+#[test]
+fn cancellation_probe_limits_reads_and_ignores_unreadable_records() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Unreadable(AtomicUsize);
+    impl RunRepository for Unreadable {
+        fn create(&self, _: &PipelineRun) -> Result<(), String> {
+            unreachable!()
+        }
+        fn save(&self, _: &PipelineRun) -> Result<(), String> {
+            unreachable!()
+        }
+        fn load(&self, _: &str) -> Result<PipelineRun, LoadError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(LoadError::Failed("temporary read error".into()))
+        }
+        fn list(&self) -> Result<Vec<PipelineRun>, String> {
+            unreachable!()
+        }
+    }
+    let repository = Unreadable(AtomicUsize::new(0));
+    let cancelled = cancellation_probe(&repository, "run".into());
+    let started = std::time::Instant::now();
+    assert!((0..1000).all(|_| !cancelled()));
+    let polls = started.elapsed().as_millis() as usize / 250 + 1;
+    assert!(repository.0.load(Ordering::Relaxed) <= polls);
 }

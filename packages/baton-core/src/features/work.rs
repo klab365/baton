@@ -8,8 +8,7 @@ use crate::{
     features::{
         human_actions::human_handoff,
         pipeline_engine::{
-            append_bounded_trace, elapsed_ms, publish, repeated_blocker, repeated_blocker_message,
-            utc_now,
+            elapsed_ms, publish, repeated_blocker, repeated_blocker_message, utc_now,
         },
     },
     ports::{
@@ -57,7 +56,6 @@ pub struct SubmitWork {
     pub id: String,
     pub result: WorkSubmission,
     pub input: Option<String>,
-    pub trace: Vec<crate::domain::pipeline::RunTraceEntry>,
 }
 #[derive(MediCommand)]
 #[medi_command(return_type = PipelineRun, error_type = String)]
@@ -67,7 +65,6 @@ pub struct FailWork {
     pub step_id: String,
     pub attempt: u32,
     pub input: String,
-    pub trace: Vec<crate::domain::pipeline::RunTraceEntry>,
     pub failure: WorkFailure,
     pub failure_detail: Option<String>,
 }
@@ -184,7 +181,10 @@ async fn cancel_work_handler(
 ) -> Result<PipelineRun, String> {
     let run = resources.runs.load(&command.id)?;
     validate_workspace(&run, &resources.workspace)?;
-    crate::features::runs::cancel_run(resources.runs.as_ref(), &command.id)
+    Ok(crate::features::runs::cancel_run(
+        resources.runs.as_ref(),
+        &command.id,
+    )?)
 }
 
 fn execution_marker(attempt: u32) -> String {
@@ -965,11 +965,6 @@ async fn submit_work_handler(
             }
         }
         run.steps[index].input = command.input;
-        let mut trace = command.trace;
-        for entry in &mut trace {
-            entry.attempt = Some(result.attempt);
-        }
-        append_bounded_trace(&mut run, trace);
         run.session
             .as_mut()
             .ok_or("Missing session")?
@@ -1036,11 +1031,6 @@ async fn fail_work_handler(
         .and_then(|started| elapsed_ms(started, &ended_at));
     run.steps[index].ended_at = Some(ended_at);
     run.steps[index].input = Some(command.input);
-    let mut trace = command.trace;
-    for entry in &mut trace {
-        entry.attempt = Some(command.attempt);
-    }
-    append_bounded_trace(&mut run, trace);
     let message = command
         .failure_detail
         .as_deref()

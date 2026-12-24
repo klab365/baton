@@ -258,48 +258,14 @@ impl std::error::Error for RuntimeError {}
 /// The core validates all submitted decisions before applying transitions.
 pub trait AgentRuntime: Send {
     /// Executes one turn. The caller owns iteration, validation and transitions.
-    /// Existing runtimes use this bridge until they implement the turn contract directly.
+    /// Implementations must run in the given worktree without changing global process
+    /// state, and forward only bounded, sanitized activity.
     fn run_turn(
         &mut self,
         request: TurnRequest<'_>,
         cancelled: &dyn Fn() -> bool,
         observer: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
-    ) -> Result<TurnResult, RuntimeError> {
-        if cancelled() {
-            return Err(RuntimeError::Cancelled);
-        }
-        let history_required = request.session == TurnSession::ResumeRequired;
-        if history_required && !self.supports_session_resumption(request.agent) {
-            return Err(RuntimeError::SessionUnavailable);
-        }
-        self.set_history_required(history_required);
-        let output = self
-            .execute_pipeline_step_observing(
-                request.worktree,
-                request.agent,
-                request.prompt,
-                request.allowed_outcomes,
-                cancelled,
-                observer,
-            )
-            .map_err(|error| {
-                if cancelled() {
-                    RuntimeError::Cancelled
-                } else {
-                    RuntimeError::Failed(error)
-                }
-            })?;
-        let report = match (self.take_report_error(), self.take_decision()) {
-            (Some(error), _) => TurnReport::Invalid(error),
-            (None, Some(decision)) => TurnReport::Reported(decision),
-            (None, None) => TurnReport::Missing,
-        };
-        Ok(TurnResult {
-            output,
-            report,
-            usage: self.take_usage(),
-        })
-    }
+    ) -> Result<TurnResult, RuntimeError>;
 
     /// Whether this runtime can resume this agent's conversation within a run.
     /// Implementations must report support explicitly; unsupported runtimes must
@@ -308,9 +274,6 @@ pub trait AgentRuntime: Send {
 
     /// Scope persisted runtime state to a single Baton run.
     fn set_run_id(&mut self, run_id: &str) -> Result<(), String>;
-
-    /// Whether this agent previously completed an attempt in this run.
-    fn set_history_required(&mut self, required: bool);
 
     /// Whether the active pipeline step must return a structured handoff.
     fn set_structured_handoff_required(&mut self, _required: bool) {}
@@ -328,91 +291,9 @@ pub trait AgentRuntime: Send {
         _command: &str,
         _timeout_seconds: u32,
         _cancelled: &dyn Fn() -> bool,
-    ) -> Result<crate::domain::work::CheckResult, String>;
-
-    /// Lists models exposed by this explicitly selected runtime without reading credentials.
-    fn list_models(&mut self) -> Result<Vec<RuntimeModel>, String>;
-
-    fn execute_cancellable(
-        &mut self,
-        directory: &std::path::Path,
-        agent: &Agent,
-        input: &str,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<String, String>;
-
-    /// Executes a pipeline step with the outcomes its transitions allow.
-    fn execute_pipeline_step(
-        &mut self,
-        directory: &std::path::Path,
-        agent: &Agent,
-        input: &str,
-        _allowed_outcomes: &[Outcome],
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<String, String>;
-
-    /// Executes a step while forwarding bounded, sanitized activity as it is observed.
-    fn execute_pipeline_step_observed(
-        &mut self,
-        directory: &std::path::Path,
-        agent: &Agent,
-        input: &str,
-        allowed_outcomes: &[Outcome],
-        cancelled: &dyn Fn() -> bool,
-        _observer: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
-    ) -> Result<String, String>;
-
-    /// Executes a step and forwards typed usage independently from activity traces.
-    /// Legacy runtimes inherit the trace-only behavior and report final usage on completion.
-    fn execute_pipeline_step_observing(
-        &mut self,
-        directory: &std::path::Path,
-        agent: &Agent,
-        input: &str,
-        allowed_outcomes: &[Outcome],
-        cancelled: &dyn Fn() -> bool,
-        observer: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
-    ) -> Result<String, String> {
-        let mut trace_observer = |entry| observer(RuntimeObservation::Trace(entry));
-        self.execute_pipeline_step_observed(
-            directory,
-            agent,
-            input,
-            allowed_outcomes,
-            cancelled,
-            &mut trace_observer,
-        )
+    ) -> Result<crate::domain::work::CheckResult, String> {
+        Err("Shell execution is not configured".into())
     }
-
-    /// Takes the structured decision reported by the last pipeline step, if any.
-    fn take_decision(&mut self) -> Option<AgentDecision>;
-
-    /// Takes the Baton validator's error for the last submitted report, if any.
-    fn take_report_error(&mut self) -> Option<String> {
-        None
-    }
-
-    /// Sanitized metadata only; never raw runtime diagnostics or authentication data.
-    fn take_events(&mut self) -> Vec<String>;
-
-    /// Provider-reported usage from the most recent pipeline attempt, when available.
-    /// Implementations must return `None` rather than fabricated zeroes when unsupported.
-    fn take_usage(&mut self) -> Option<crate::domain::pipeline::ModelUsage> {
-        None
-    }
-
-    /// Complete sanitized transcript captured by the runtime, including messages
-    /// and tool activity where the runtime exposes it.
-    fn take_trace(&mut self) -> Vec<RunTraceEntry>;
-
-    /// Executes in the isolated task worktree. Implementations must not change
-    /// global process state such as the current working directory.
-    fn execute(
-        &mut self,
-        directory: &std::path::Path,
-        agent: &Agent,
-        input: &str,
-    ) -> Result<String, String>;
 }
 
 /// Constructs an agent runtime for a snapshotted pipeline configuration.

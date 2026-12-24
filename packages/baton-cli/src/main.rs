@@ -210,8 +210,21 @@ async fn load_project_config(
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    baton_server::block_on(run())
+}
+
+/// Agents run in their own process groups, so a terminal Ctrl-C does not reach them.
+fn terminate_children_on_signal() {
+    tokio::spawn(async {
+        if baton_server::shutdown_signal().await.is_ok() {
+            baton_adapters::process::terminate_all();
+            std::process::exit(130);
+        }
+    });
+}
+
+async fn run() -> anyhow::Result<()> {
     if env::args().nth(1).as_deref() == Some("install") {
         let args: Vec<_> = env::args().skip(2).collect();
         if args != ["pi"] {
@@ -220,6 +233,7 @@ async fn main() -> anyhow::Result<()> {
         return install_pi(env!("CARGO_PKG_VERSION"), option_env!("BATON_RELEASE_TAG"));
     }
     if matches!(env::args().nth(1).as_deref(), Some("work" | "run")) {
+        terminate_children_on_signal();
         let mut args: Vec<String> = env::args().skip(2).collect();
         if env::args().nth(1).as_deref() == Some("run") {
             if args.first().is_some_and(|arg| arg == "--auto") {
@@ -336,9 +350,8 @@ async fn main() -> anyhow::Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos()
         );
-        let credential_store =
-            baton_adapters::credentials::FilesystemCredentialRepository::for_project(&project)
-                .map_err(anyhow::Error::msg)?;
+        let auth_root =
+            baton_adapters::storage::project_directory(&project).map_err(anyhow::Error::msg)?;
         let repository: Arc<dyn baton_core::ports::runs::RunRepository> = Arc::new(
             baton_adapters::repositories::filesystem_run::FilesystemRunRepository(project.clone()),
         );
@@ -347,13 +360,9 @@ async fn main() -> anyhow::Result<()> {
                 project.clone(),
             ),
         );
-        let auth_root = credential_store.root_path().to_path_buf();
-        let credentials: Arc<dyn baton_core::ports::credentials::CredentialRepository> =
-            Arc::new(credential_store);
         let runtime_factory: Arc<dyn baton_core::ports::runtime::AgentRuntimeFactory> =
             Arc::new(baton_adapters::runtime::ConfiguredRuntimeFactory {
                 project_dir: project,
-                credentials,
                 auth_root,
             });
         let mediator = CliRunMediator::builder()

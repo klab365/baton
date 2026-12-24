@@ -8,8 +8,12 @@ use baton_core::{
     },
     features::{human_actions::resume_human, pipeline_engine::*},
     ports::{
+        LeaseError, LoadError,
         runs::RunRepository,
-        runtime::{AgentDecision, AgentRuntime, AgentRuntimeFactory},
+        runtime::{
+            AgentDecision, AgentRuntime, AgentRuntimeFactory, RuntimeError, RuntimeObservation,
+            TurnReport, TurnRequest, TurnResult, TurnSession,
+        },
         worktrees::WorktreeManager,
     },
 };
@@ -19,6 +23,15 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+
+/// Build a turn from scripted text and an optional scripted decision.
+fn turn_result(output: String, decision: Option<AgentDecision>) -> TurnResult {
+    TurnResult {
+        output,
+        report: decision.map_or(TurnReport::Missing, TurnReport::Reported),
+        usage: None,
+    }
+}
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -90,50 +103,7 @@ impl Script {
         }
     }
 }
-impl AgentRuntime for Script {
-    fn list_models(&mut self) -> Result<Vec<baton_core::domain::runtime::RuntimeModel>, String> {
-        Err("This runtime does not expose model discovery".into())
-    }
-    fn execute_cancellable(
-        &mut self,
-        directory: &Path,
-        agent: &Agent,
-        input: &str,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<String, String> {
-        if cancelled() {
-            return Err("Run cancelled".into());
-        }
-        self.execute(directory, agent, input)
-    }
-    fn take_events(&mut self) -> Vec<String> {
-        Vec::new()
-    }
-    fn take_trace(&mut self) -> Vec<baton_core::domain::pipeline::RunTraceEntry> {
-        Vec::new()
-    }
-    fn supports_session_resumption(&self, _: &Agent) -> bool {
-        !self.no_session
-    }
-    fn set_run_id(&mut self, run_id: &str) -> Result<(), String> {
-        self.run_ids.push(run_id.to_owned());
-        Ok(())
-    }
-    fn set_history_required(&mut self, required: bool) {
-        self.history_required.push(required);
-    }
-    fn set_structured_handoff_history(&mut self, history: Vec<StructuredHandoffAttempt>) {
-        self.structured_history = history;
-    }
-    fn execute_shell(
-        &mut self,
-        directory: &Path,
-        command: &str,
-        timeout_seconds: u32,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<baton_core::domain::work::CheckResult, String> {
-        baton_adapters::work::run_shell(directory, command, timeout_seconds, cancelled)
-    }
+impl Script {
     fn execute(&mut self, directory: &Path, _agent: &Agent, input: &str) -> Result<String, String> {
         assert!(directory.join(".git").exists());
         self.inputs.push(input.to_owned());
@@ -186,13 +156,12 @@ impl AgentRuntime for Script {
             Ok(output)
         }
     }
-    fn execute_pipeline_step(
+    fn execute_step(
         &mut self,
         directory: &Path,
         agent: &Agent,
         input: &str,
         allowed_outcomes: &[Outcome],
-        _cancelled: &dyn Fn() -> bool,
     ) -> Result<String, String> {
         self.allowed.push(allowed_outcomes.to_vec());
         let call = self.inputs.len();
@@ -235,13 +204,12 @@ impl AgentRuntime for Script {
         }
         Ok(output)
     }
-    fn execute_pipeline_step_observed(
+    fn observed_step(
         &mut self,
         directory: &Path,
         agent: &Agent,
         input: &str,
         allowed_outcomes: &[Outcome],
-        cancelled: &dyn Fn() -> bool,
         observer: &mut dyn FnMut(baton_core::domain::pipeline::RunTraceEntry) -> Result<(), String>,
     ) -> Result<String, String> {
         if input.contains("Structured context limit:")
@@ -263,15 +231,14 @@ impl AgentRuntime for Script {
                 content: r#"{"messageRoles":["user"],"toolNames":[]}"#.into(),
             })?;
         }
-        self.execute_pipeline_step(directory, agent, input, allowed_outcomes, cancelled)
+        self.execute_step(directory, agent, input, allowed_outcomes)
     }
-    fn execute_pipeline_step_observing(
+    fn observing_step(
         &mut self,
         directory: &Path,
         agent: &Agent,
         input: &str,
         allowed_outcomes: &[Outcome],
-        cancelled: &dyn Fn() -> bool,
         observer: &mut dyn FnMut(
             baton_core::ports::runtime::RuntimeObservation,
         ) -> Result<(), String>,
@@ -291,17 +258,56 @@ impl AgentRuntime for Script {
         }
         let mut trace_observer =
             |entry| observer(baton_core::ports::runtime::RuntimeObservation::Trace(entry));
-        self.execute_pipeline_step_observed(
+        self.observed_step(
             directory,
             agent,
             input,
             allowed_outcomes,
-            cancelled,
             &mut trace_observer,
         )
     }
-    fn take_decision(&mut self) -> Option<AgentDecision> {
-        self.decision.take()
+}
+impl AgentRuntime for Script {
+    fn run_turn(
+        &mut self,
+        request: TurnRequest<'_>,
+        cancelled: &dyn Fn() -> bool,
+        observer: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+    ) -> Result<TurnResult, RuntimeError> {
+        if cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
+        self.history_required
+            .push(request.session == TurnSession::ResumeRequired);
+        let output = self
+            .observing_step(
+                request.worktree,
+                request.agent,
+                request.prompt,
+                request.allowed_outcomes,
+                observer,
+            )
+            .map_err(RuntimeError::Failed)?;
+        Ok(turn_result(output, self.decision.take()))
+    }
+    fn supports_session_resumption(&self, _: &Agent) -> bool {
+        !self.no_session
+    }
+    fn set_run_id(&mut self, run_id: &str) -> Result<(), String> {
+        self.run_ids.push(run_id.to_owned());
+        Ok(())
+    }
+    fn set_structured_handoff_history(&mut self, history: Vec<StructuredHandoffAttempt>) {
+        self.structured_history = history;
+    }
+    fn execute_shell(
+        &mut self,
+        directory: &Path,
+        command: &str,
+        timeout_seconds: u32,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<baton_core::domain::work::CheckResult, String> {
+        baton_adapters::work::run_shell(directory, command, timeout_seconds, cancelled)
     }
 }
 fn config() -> ProjectConfig {
@@ -1251,11 +1257,7 @@ fn human_resume_releases_action_lease_before_live_observation() {
 
 #[test]
 fn cancellation_after_step_start_is_serialized_before_agent_side_effects() {
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    };
+    use std::sync::{Mutex, mpsc};
 
     struct PauseStartRepository {
         inner: FilesystemRunRepository,
@@ -1266,7 +1268,7 @@ fn cancellation_after_step_start_is_serialized_before_agent_side_effects() {
         fn acquire_action_lease(
             &self,
             id: &str,
-        ) -> Result<Box<dyn baton_core::ports::runs::RunActionLease>, String> {
+        ) -> Result<Box<dyn baton_core::ports::runs::RunActionLease>, LeaseError> {
             self.inner.acquire_action_lease(id)
         }
         fn worktree_manager(&self) -> Result<Box<dyn WorktreeManager>, String> {
@@ -1278,7 +1280,7 @@ fn cancellation_after_step_start_is_serialized_before_agent_side_effects() {
         fn save(&self, run: &PipelineRun) -> Result<(), String> {
             self.inner.save(run)
         }
-        fn load(&self, id: &str) -> Result<PipelineRun, String> {
+        fn load(&self, id: &str) -> Result<PipelineRun, LoadError> {
             self.inner.load(id)
         }
         fn list(&self) -> Result<Vec<PipelineRun>, String> {
@@ -1292,74 +1294,24 @@ fn cancellation_after_step_start_is_serialized_before_agent_side_effects() {
             self.inner.publish(event)
         }
     }
-    struct WaitForCancellation(Arc<AtomicBool>);
+    struct WaitForCancellation;
     impl AgentRuntime for WaitForCancellation {
-        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn set_history_required(&mut self, _: bool) {}
-        fn execute_shell(
+        fn run_turn(
             &mut self,
-            _: &Path,
-            _: &str,
-            _: u32,
-            _: &dyn Fn() -> bool,
-        ) -> Result<baton_core::domain::work::CheckResult, String> {
-            Err("Shell execution is not configured".into())
-        }
-        fn list_models(
-            &mut self,
-        ) -> Result<Vec<baton_core::domain::runtime::RuntimeModel>, String> {
-            Err("This runtime does not expose model discovery".into())
-        }
-        fn execute_pipeline_step(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            _: &[Outcome],
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            self.execute_cancellable(d, a, i, c)
-        }
-        fn execute_pipeline_step_observed(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            o: &[Outcome],
-            c: &dyn Fn() -> bool,
-            _: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
-        ) -> Result<String, String> {
-            self.execute_pipeline_step(d, a, i, o, c)
-        }
-        fn take_decision(&mut self) -> Option<AgentDecision> {
-            None
-        }
-        fn take_events(&mut self) -> Vec<String> {
-            Vec::new()
-        }
-        fn take_trace(&mut self) -> Vec<RunTraceEntry> {
-            Vec::new()
-        }
-        fn supports_session_resumption(&self, _: &Agent) -> bool {
-            true
-        }
-        fn execute(&mut self, _: &Path, _: &Agent, _: &str) -> Result<String, String> {
-            self.0.store(true, Ordering::SeqCst);
-            Ok("unexpected side effect".into())
-        }
-        fn execute_cancellable(
-            &mut self,
-            _: &Path,
-            _: &Agent,
-            _: &str,
+            _: TurnRequest<'_>,
             cancelled: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
+            _: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+        ) -> Result<TurnResult, RuntimeError> {
             while !cancelled() {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            Err("Run cancelled".into())
+            Err(RuntimeError::Cancelled)
+        }
+        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_session_resumption(&self, _: &Agent) -> bool {
+            true
         }
     }
 
@@ -1378,8 +1330,6 @@ fn cancellation_after_step_start_is_serialized_before_agent_side_effects() {
         started: started_tx,
         release: Mutex::new(release_rx),
     };
-    let cancelled_side_effect = Arc::new(AtomicBool::new(false));
-    let runtime_flag = cancelled_side_effect.clone();
     let run_config = config.clone();
     let execution = std::thread::spawn(move || {
         start_pipeline(
@@ -1387,7 +1337,7 @@ fn cancellation_after_step_start_is_serialized_before_agent_side_effects() {
             "draft",
             "task",
             "step-start-cancel",
-            &mut WaitForCancellation(runtime_flag),
+            &mut WaitForCancellation,
             &repository,
         )
     });
@@ -1406,7 +1356,6 @@ fn cancellation_after_step_start_is_serialized_before_agent_side_effects() {
     );
     let final_run = execution.join().unwrap().unwrap();
     assert_eq!(final_run.status, Status::Cancelled);
-    assert!(!cancelled_side_effect.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -1426,7 +1375,7 @@ fn cancellation_wins_over_a_non_observer_terminal_write() {
         fn acquire_action_lease(
             &self,
             id: &str,
-        ) -> Result<Box<dyn baton_core::ports::runs::RunActionLease>, String> {
+        ) -> Result<Box<dyn baton_core::ports::runs::RunActionLease>, LeaseError> {
             let lease = self.inner().acquire_action_lease(id);
             if lease.is_err() {
                 let _ = self.lease_contended.send(());
@@ -1442,7 +1391,7 @@ fn cancellation_wins_over_a_non_observer_terminal_write() {
         fn save(&self, run: &PipelineRun) -> Result<(), String> {
             self.inner().save(run)
         }
-        fn load(&self, id: &str) -> Result<PipelineRun, String> {
+        fn load(&self, id: &str) -> Result<PipelineRun, LoadError> {
             self.inner().load(id)
         }
         fn list(&self) -> Result<Vec<PipelineRun>, String> {
@@ -1453,74 +1402,33 @@ fn cancellation_wins_over_a_non_observer_terminal_write() {
         }
     }
     struct PausedRuntime(mpsc::Sender<()>, mpsc::Receiver<()>);
-    impl AgentRuntime for PausedRuntime {
-        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn set_history_required(&mut self, _: bool) {}
-        fn execute_shell(
-            &mut self,
-            _: &Path,
-            _: &str,
-            _: u32,
-            _: &dyn Fn() -> bool,
-        ) -> Result<baton_core::domain::work::CheckResult, String> {
-            Err("Shell execution is not configured".into())
-        }
-        fn list_models(
-            &mut self,
-        ) -> Result<Vec<baton_core::domain::runtime::RuntimeModel>, String> {
-            Err("This runtime does not expose model discovery".into())
-        }
-        fn execute_cancellable(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            if c() {
-                return Err("Run cancelled".into());
-            }
-            self.execute(d, a, i)
-        }
-        fn execute_pipeline_step(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            _: &[Outcome],
-            c: &dyn Fn() -> bool,
-        ) -> Result<String, String> {
-            self.execute_cancellable(d, a, i, c)
-        }
-        fn execute_pipeline_step_observed(
-            &mut self,
-            d: &Path,
-            a: &Agent,
-            i: &str,
-            o: &[Outcome],
-            c: &dyn Fn() -> bool,
-            _: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
-        ) -> Result<String, String> {
-            self.execute_pipeline_step(d, a, i, o, c)
-        }
-        fn take_decision(&mut self) -> Option<AgentDecision> {
-            None
-        }
-        fn take_events(&mut self) -> Vec<String> {
-            Vec::new()
-        }
-        fn take_trace(&mut self) -> Vec<RunTraceEntry> {
-            Vec::new()
-        }
-        fn supports_session_resumption(&self, _: &Agent) -> bool {
-            true
-        }
+    impl PausedRuntime {
         fn execute(&mut self, _: &Path, _: &Agent, _: &str) -> Result<String, String> {
             self.0.send(()).unwrap();
             self.1.recv().unwrap();
             Ok("Completed just as cancellation arrived".into())
+        }
+    }
+    impl AgentRuntime for PausedRuntime {
+        fn run_turn(
+            &mut self,
+            request: TurnRequest<'_>,
+            cancelled: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+        ) -> Result<TurnResult, RuntimeError> {
+            if cancelled() {
+                return Err(RuntimeError::Cancelled);
+            }
+            let output = self
+                .execute(request.worktree, request.agent, request.prompt)
+                .map_err(RuntimeError::Failed)?;
+            Ok(turn_result(output, None))
+        }
+        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_session_resumption(&self, _: &Agent) -> bool {
+            true
         }
     }
 
@@ -1669,7 +1577,7 @@ fn routed_agent_rework_continues_with_handoff_before_completion() {
     assert_eq!(run.steps[0].output.as_deref(), Some("Tool handoff"));
     assert_eq!(run.handoff.as_deref(), Some("Verified"));
     assert_eq!(run.trace.len(), 15);
-    for (index, traces) in run.trace.chunks_exact(3).enumerate() {
+    for (index, traces) in run.trace.as_chunks::<3>().0.iter().enumerate() {
         assert!(
             traces
                 .iter()

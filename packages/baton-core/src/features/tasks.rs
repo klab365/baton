@@ -3,8 +3,12 @@ use crate::{
         pipeline::{PipelineRun, Status, TaskRunContext},
         project::{ConfigState, ProjectConfig},
     },
-    features::pipeline_engine::{start_pipeline_for_task_with_worktree, utc_now},
+    features::{
+        pipeline_engine::{start_pipeline_for_task_with_worktree, utc_now},
+        runs::blocking,
+    },
     ports::{
+        LoadError,
         project_config::ProjectConfigRepository,
         runs::RunRepository,
         runtime::{AgentRuntime, AgentRuntimeFactory, MAX_HANDOFF_BYTES},
@@ -25,6 +29,39 @@ pub enum TaskRunStartError {
     Pipeline(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskError {
+    NotFound,
+    Conflict(String),
+    Invalid(String),
+    Storage(String),
+}
+impl std::fmt::Display for TaskError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => formatter.write_str("Task not found"),
+            Self::Conflict(message) | Self::Invalid(message) | Self::Storage(message) => {
+                formatter.write_str(message)
+            }
+        }
+    }
+}
+impl std::error::Error for TaskError {}
+impl From<LoadError> for TaskError {
+    fn from(error: LoadError) -> Self {
+        match error {
+            LoadError::NotFound => Self::NotFound,
+            LoadError::Failed(message) => Self::Storage(message),
+        }
+    }
+}
+/// Untyped failures come from repositories and the blocking executor.
+impl From<String> for TaskError {
+    fn from(message: String) -> Self {
+        Self::Storage(message)
+    }
+}
+
 #[derive(Clone)]
 pub struct TaskFeatureResources {
     pub tasks: Arc<dyn TaskRepository>,
@@ -35,23 +72,23 @@ pub struct TaskFeatureResources {
 }
 
 #[derive(MediCommand)]
-#[medi_command(return_type = Vec<Task>, error_type = String)]
+#[medi_command(return_type = Vec<Task>, error_type = TaskError)]
 pub struct ListTasks;
 
 #[derive(MediCommand)]
-#[medi_command(return_type = Task, error_type = String)]
+#[medi_command(return_type = Task, error_type = TaskError)]
 pub struct GetTask {
     pub id: String,
 }
 
 #[derive(MediCommand)]
-#[medi_command(return_type = Vec<PipelineRun>, error_type = String)]
+#[medi_command(return_type = Vec<PipelineRun>, error_type = TaskError)]
 pub struct ListTaskRuns {
     pub task_id: String,
 }
 
 #[derive(MediCommand)]
-#[medi_command(return_type = Task, error_type = String)]
+#[medi_command(return_type = Task, error_type = TaskError)]
 pub struct CreateTask {
     pub id: String,
     pub input: TaskInput,
@@ -59,7 +96,7 @@ pub struct CreateTask {
 }
 
 #[derive(MediCommand)]
-#[medi_command(return_type = Task, error_type = String)]
+#[medi_command(return_type = Task, error_type = TaskError)]
 pub struct UpdateTask {
     pub id: String,
     pub input: TaskInput,
@@ -67,7 +104,7 @@ pub struct UpdateTask {
 }
 
 #[derive(MediCommand)]
-#[medi_command(error_type = String)]
+#[medi_command(error_type = TaskError)]
 pub struct DeleteTask {
     pub id: String,
 }
@@ -315,11 +352,13 @@ fn validate_task_readiness(
 
 async fn load_task_project_config(
     resources: &TaskFeatureResources,
-) -> Result<ProjectConfig, String> {
+) -> Result<ProjectConfig, TaskError> {
     match resources.project_config.load().await? {
         ConfigState::Ready(snapshot) => Ok(snapshot.config),
-        ConfigState::Missing => Err("A valid project configuration is required".into()),
-        ConfigState::Invalid(message) => Err(message),
+        ConfigState::Missing => Err(TaskError::Invalid(
+            "A valid project configuration is required".into(),
+        )),
+        ConfigState::Invalid(message) => Err(TaskError::Invalid(message)),
     }
 }
 
@@ -327,81 +366,107 @@ async fn load_task_project_config(
 async fn list_tasks_handler(
     resources: TaskFeatureResources,
     _command: ListTasks,
-) -> Result<Vec<Task>, String> {
-    let mut tasks = resources.tasks.list()?;
-    for task in &mut tasks {
-        *task = reconcile_completed_task(
-            resources.tasks.as_ref(),
-            resources.runs.as_ref(),
-            task.clone(),
-        )?;
-    }
-    tasks.sort_by(|left, right| {
-        right
-            .created_at
-            .cmp(&left.created_at)
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    Ok(tasks)
+) -> Result<Vec<Task>, TaskError> {
+    blocking(move || {
+        let mut tasks = resources.tasks.list()?;
+        if tasks.iter().any(|task| task.status == TaskStatus::Doing) {
+            let runs = resources.runs.list()?;
+            for task in &mut tasks {
+                reconcile_completed_task(
+                    resources.tasks.as_ref(),
+                    resources.runs.as_ref(),
+                    &runs,
+                    task,
+                )?;
+            }
+        }
+        tasks.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(tasks)
+    })
+    .await?
 }
 
 #[medi_handler]
 async fn get_task_handler(
     resources: TaskFeatureResources,
     command: GetTask,
-) -> Result<Task, String> {
-    let task = resources.tasks.load(&command.id)?;
-    reconcile_completed_task(resources.tasks.as_ref(), resources.runs.as_ref(), task)
+) -> Result<Task, TaskError> {
+    blocking(move || {
+        let mut task = resources.tasks.load(&command.id)?;
+        if task.status == TaskStatus::Doing {
+            let runs = resources.runs.list()?;
+            reconcile_completed_task(
+                resources.tasks.as_ref(),
+                resources.runs.as_ref(),
+                &runs,
+                &mut task,
+            )?;
+        }
+        Ok(task)
+    })
+    .await?
 }
 
+fn latest_run_succeeded(runs: &[PipelineRun], task_id: &str) -> bool {
+    runs.iter()
+        .filter(|run| run.task_id.as_deref() == Some(task_id))
+        .max_by(|a, b| a.started_at.cmp(&b.started_at))
+        .is_some_and(|run| run.status == Status::Succeeded)
+}
+
+/// Mark a task done if a restart hid the completion of its latest run. `known_runs` only
+/// selects candidates; the decision uses state read again under the task lease.
 fn reconcile_completed_task(
     tasks: &dyn TaskRepository,
     runs: &dyn RunRepository,
-    task: Task,
-) -> Result<Task, String> {
-    if task.status != TaskStatus::Doing {
-        return Ok(task);
+    known_runs: &[PipelineRun],
+    task: &mut Task,
+) -> Result<(), TaskError> {
+    if task.status != TaskStatus::Doing || !latest_run_succeeded(known_runs, &task.id) {
+        return Ok(());
     }
     let Ok(_lease) = tasks.acquire_operation_lease(&task.id) else {
-        return Ok(task);
+        return Ok(());
     };
-    let mut task = tasks.load(&task.id)?;
-    if task.status == TaskStatus::Doing
-        && runs
-            .list()?
-            .into_iter()
-            .filter(|run| run.task_id.as_deref() == Some(&task.id))
-            .max_by(|a, b| a.started_at.cmp(&b.started_at))
-            .is_some_and(|run| run.status == Status::Succeeded)
-    {
+    *task = tasks.load(&task.id)?;
+    if task.status == TaskStatus::Doing && latest_run_succeeded(&runs.list()?, &task.id) {
         task.status = TaskStatus::Done;
         task.updated_at = utc_now().max(task.updated_at.clone());
-        tasks.save(&task)?;
+        tasks.save(task)?;
     }
-    Ok(task)
+    Ok(())
 }
 
 #[medi_handler]
 async fn list_task_runs_handler(
     resources: TaskFeatureResources,
     command: ListTaskRuns,
-) -> Result<Vec<PipelineRun>, String> {
-    resources.tasks.load(&command.task_id)?;
-    Ok(resources
-        .runs
-        .list()?
-        .into_iter()
-        .filter(|run| run.task_id.as_deref() == Some(&command.task_id))
-        .collect())
+) -> Result<Vec<PipelineRun>, TaskError> {
+    blocking(move || {
+        resources.tasks.load(&command.task_id)?;
+        Ok(resources
+            .runs
+            .list()?
+            .into_iter()
+            .filter(|run| run.task_id.as_deref() == Some(&command.task_id))
+            .collect())
+    })
+    .await?
 }
 
 #[medi_handler]
 async fn create_task_handler(
     resources: TaskFeatureResources,
     command: CreateTask,
-) -> Result<Task, String> {
+) -> Result<Task, TaskError> {
     let config = load_task_project_config(&resources).await?;
-    let task = Task::create(command.id, command.input, config, command.now)?;
+    let task =
+        Task::create(command.id, command.input, config, command.now).map_err(TaskError::Invalid)?;
     resources.tasks.save(&task)?;
     Ok(task)
 }
@@ -410,11 +475,11 @@ async fn create_task_handler(
 async fn update_task_handler(
     resources: TaskFeatureResources,
     command: UpdateTask,
-) -> Result<Task, String> {
+) -> Result<Task, TaskError> {
     let config = load_task_project_config(&resources).await?;
     let tasks = resources.tasks;
     let runs = resources.runs;
-    tokio::task::spawn_blocking(move || {
+    blocking(move || {
         update_task(
             tasks.as_ref(),
             runs.as_ref(),
@@ -424,20 +489,17 @@ async fn update_task_handler(
             command.now,
         )
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await?
 }
 
 #[medi_handler]
 async fn delete_task_handler(
     resources: TaskFeatureResources,
     command: DeleteTask,
-) -> Result<(), String> {
+) -> Result<(), TaskError> {
     let tasks = resources.tasks;
     let runs = resources.runs;
-    tokio::task::spawn_blocking(move || delete_task(tasks.as_ref(), runs.as_ref(), &command.id))
-        .await
-        .map_err(|error| error.to_string())?
+    blocking(move || delete_task(tasks.as_ref(), runs.as_ref(), &command.id)).await?
 }
 
 #[medi_handler]
@@ -449,13 +511,13 @@ async fn start_task_run_handler(
         .tasks
         .acquire_operation_lease(&command.task_id)
         .map_err(|_| TaskRunStartError::Conflict("This task already has an active run".into()))?;
-    let mut task = resources.tasks.load(&command.task_id).map_err(|message| {
-        if message.contains("No such file") {
-            TaskRunStartError::NotFound
-        } else {
-            TaskRunStartError::Infrastructure(message)
-        }
-    })?;
+    let mut task = resources
+        .tasks
+        .load(&command.task_id)
+        .map_err(|error| match error {
+            LoadError::NotFound => TaskRunStartError::NotFound,
+            LoadError::Failed(message) => TaskRunStartError::Infrastructure(message),
+        })?;
     let config = match resources
         .project_config
         .load()
@@ -516,22 +578,20 @@ pub fn update_task(
     input: TaskInput,
     config: ProjectConfig,
     now: String,
-) -> Result<Task, String> {
-    let _lease = repository.acquire_operation_lease(id)?;
+) -> Result<Task, TaskError> {
+    let _lease = repository
+        .acquire_operation_lease(id)
+        .map_err(TaskError::Conflict)?;
     let mut task = repository.load(id)?;
     let was_done = task.status == TaskStatus::Done;
     let new_status = input.status;
-    if new_status == TaskStatus::Done && !was_done {
-        let latest_run = runs
-            .list()?
-            .into_iter()
-            .filter(|run| run.task_id.as_deref() == Some(id))
-            .max_by(|left, right| left.started_at.cmp(&right.started_at));
-        if !latest_run.is_some_and(|run| run.status == Status::Succeeded) {
-            return Err("A task can only be marked done after a successful run".into());
-        }
+    if new_status == TaskStatus::Done && !was_done && !latest_run_succeeded(&runs.list()?, id) {
+        return Err(TaskError::Invalid(
+            "A task can only be marked done after a successful run".into(),
+        ));
     }
-    task.update(input, config, now)?;
+    task.update(input, config, now)
+        .map_err(TaskError::Invalid)?;
     repository.save(&task)?;
     Ok(task)
 }
@@ -540,11 +600,13 @@ pub fn delete_task(
     repository: &dyn TaskRepository,
     runs: &dyn RunRepository,
     id: &str,
-) -> Result<(), String> {
-    let _lease = repository.acquire_operation_lease(id)?;
+) -> Result<(), TaskError> {
+    let _lease = repository
+        .acquire_operation_lease(id)
+        .map_err(TaskError::Conflict)?;
     let mut task = repository.load(id)?;
-    cleanup_task_worktrees(runs, &mut task)?;
-    repository.delete(id)
+    cleanup_task_worktrees(runs, &mut task).map_err(TaskError::Conflict)?;
+    Ok(repository.delete(id)?)
 }
 
 fn cleanup_task_worktrees(runs: &dyn RunRepository, task: &mut Task) -> Result<(), String> {

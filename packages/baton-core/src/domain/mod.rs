@@ -1,4 +1,3 @@
-pub mod credentials;
 pub mod pipeline;
 pub mod project;
 pub mod runtime;

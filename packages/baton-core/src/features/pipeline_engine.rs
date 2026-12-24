@@ -3,16 +3,19 @@ use crate::{
     domain::pipeline::{
         PipelineRun, RunEvent, RunTraceEntry, Status, StepRun, TaskRunContext, transitions::route,
     },
-    domain::project::{Agent, Outcome, PipelineStep, ProjectConfig},
+    domain::project::{Outcome, PipelineStep, ProjectConfig},
     ports::{
+        LeaseError,
         runs::{RunActionLease, RunRepository},
         runtime::{
-            AgentDecision, AgentRuntime, MAX_HANDOFF_BYTES, RuntimeError, RuntimeObservation,
-            TurnReport, TurnRequest, TurnResult, TurnSession,
+            AgentDecision, AgentRuntime, MAX_HANDOFF_BYTES, TurnReport, TurnRequest, TurnSession,
         },
     },
 };
-use std::time::Instant;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 const MAX_REPORT_RETRIES: usize = 2;
 const MAX_RALPH_ITERATIONS: usize = 100;
@@ -42,130 +45,23 @@ fn run_ralph_loop(
     ))
 }
 
-struct CancellableRuntime<'a, R: ?Sized> {
-    runtime: &'a mut R,
-    cancelled: &'a (dyn Fn() -> bool + Sync),
-}
-impl<R: AgentRuntime + ?Sized> AgentRuntime for CancellableRuntime<'_, R> {
-    fn run_turn(
-        &mut self,
-        request: TurnRequest<'_>,
-        _cancelled: &dyn Fn() -> bool,
-        observer: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
-    ) -> Result<TurnResult, RuntimeError> {
-        self.runtime.run_turn(request, self.cancelled, observer)
-    }
-    fn set_run_id(&mut self, run_id: &str) -> Result<(), String> {
-        self.runtime.set_run_id(run_id)
-    }
-    fn set_history_required(&mut self, required: bool) {
-        self.runtime.set_history_required(required);
-    }
-    fn set_structured_handoff_required(&mut self, required: bool) {
-        self.runtime.set_structured_handoff_required(required);
-    }
-    fn execute_shell(
-        &mut self,
-        directory: &std::path::Path,
-        command: &str,
-        timeout: u32,
-        _: &dyn Fn() -> bool,
-    ) -> Result<crate::domain::work::CheckResult, String> {
-        self.runtime
-            .execute_shell(directory, command, timeout, self.cancelled)
-    }
-    fn list_models(&mut self) -> Result<Vec<crate::domain::runtime::RuntimeModel>, String> {
-        self.runtime.list_models()
-    }
-    fn execute_cancellable(
-        &mut self,
-        directory: &std::path::Path,
-        agent: &Agent,
-        input: &str,
-        _: &dyn Fn() -> bool,
-    ) -> Result<String, String> {
-        self.runtime
-            .execute_cancellable(directory, agent, input, self.cancelled)
-    }
-    fn supports_session_resumption(&self, agent: &Agent) -> bool {
-        self.runtime.supports_session_resumption(agent)
-    }
+const CANCELLATION_POLL: Duration = Duration::from_millis(250);
 
-    fn execute(
-        &mut self,
-        directory: &std::path::Path,
-        agent: &Agent,
-        input: &str,
-    ) -> Result<String, String> {
-        self.runtime
-            .execute_cancellable(directory, agent, input, self.cancelled)
-    }
-    fn execute_pipeline_step(
-        &mut self,
-        directory: &std::path::Path,
-        agent: &Agent,
-        input: &str,
-        allowed_outcomes: &[Outcome],
-        _cancelled: &dyn Fn() -> bool,
-    ) -> Result<String, String> {
-        self.runtime.execute_pipeline_step(
-            directory,
-            agent,
-            input,
-            allowed_outcomes,
-            self.cancelled,
-        )
-    }
-    fn execute_pipeline_step_observed(
-        &mut self,
-        directory: &std::path::Path,
-        agent: &Agent,
-        input: &str,
-        allowed_outcomes: &[Outcome],
-        _cancelled: &dyn Fn() -> bool,
-        observer: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
-    ) -> Result<String, String> {
-        self.runtime.execute_pipeline_step_observed(
-            directory,
-            agent,
-            input,
-            allowed_outcomes,
-            self.cancelled,
-            observer,
-        )
-    }
-    fn execute_pipeline_step_observing(
-        &mut self,
-        directory: &std::path::Path,
-        agent: &Agent,
-        input: &str,
-        allowed_outcomes: &[Outcome],
-        _cancelled: &dyn Fn() -> bool,
-        observer: &mut dyn FnMut(crate::ports::runtime::RuntimeObservation) -> Result<(), String>,
-    ) -> Result<String, String> {
-        self.runtime.execute_pipeline_step_observing(
-            directory,
-            agent,
-            input,
-            allowed_outcomes,
-            self.cancelled,
-            observer,
-        )
-    }
-    fn take_decision(&mut self) -> Option<AgentDecision> {
-        self.runtime.take_decision()
-    }
-    fn take_report_error(&mut self) -> Option<String> {
-        self.runtime.take_report_error()
-    }
-    fn take_events(&mut self) -> Vec<String> {
-        self.runtime.take_events()
-    }
-    fn take_usage(&mut self) -> Option<crate::domain::pipeline::ModelUsage> {
-        self.runtime.take_usage()
-    }
-    fn take_trace(&mut self) -> Vec<RunTraceEntry> {
-        self.runtime.take_trace()
+/// Reports whether a run was cancelled. Runtimes call this in tight loops, so the
+/// persisted record is read at most once per poll interval. An unreadable record is not a
+/// cancellation; the lease checks around every write report such failures.
+pub fn cancellation_probe(repository: &dyn RunRepository, run_id: String) -> impl Fn() -> bool {
+    let state = Mutex::new((None::<Instant>, false));
+    move || {
+        let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+        let (checked, cancelled) = &mut *state;
+        if !*cancelled && checked.is_none_or(|at| at.elapsed() >= CANCELLATION_POLL) {
+            *cancelled = repository
+                .load(&run_id)
+                .is_ok_and(|run| run.status == Status::Cancelled);
+            *checked = Some(Instant::now());
+        }
+        *cancelled
     }
 }
 
@@ -173,21 +69,16 @@ pub fn acquire_action_lease_retry(
     repository: &dyn RunRepository,
     run_id: &str,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Box<dyn RunActionLease>, String> {
-    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+) -> Result<Box<dyn RunActionLease>, LeaseError> {
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if cancelled() {
-            return Err("Run cancelled".into());
+            return Err(LeaseError::Failed("Run cancelled".into()));
         }
         match repository.acquire_action_lease(run_id) {
             Ok(lease) => return Ok(lease),
-            Err(error)
-                if matches!(
-                    error.as_str(),
-                    "Run action is already in progress" | "Work action is already in progress"
-                ) && Instant::now() < deadline =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+            Err(LeaseError::Busy(_)) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
             }
             Err(error) => return Err(error),
         }
@@ -1087,13 +978,7 @@ pub fn execute_graph(
             run.steps.push(pending(step));
             run.steps.len() - 1
         };
-        let cancellation_id = run.id.clone();
-        let cancelled = || {
-            repository
-                .load(&cancellation_id)
-                .map(|r| r.status == Status::Cancelled)
-                .unwrap_or(true)
-        };
+        let cancelled = cancellation_probe(repository, run.id.clone());
         let activation_lease = match acquire_active_run_lease(repository, &run, &cancelled) {
             Ok(lease) => lease,
             Err(error) => {
@@ -1271,16 +1156,12 @@ pub fn execute_graph(
             .ok_or("Missing isolated worktree")?
             .path
             .clone();
-        let mut guarded = CancellableRuntime {
-            runtime,
-            cancelled: &cancelled,
-        };
         let usage = std::cell::RefCell::new(None);
         let completed_iteration_usage = std::cell::RefCell::new(None);
         let result = if history_unavailable {
             Err("Runtime does not support resuming this agent's session".to_owned())
         } else {
-            guarded.set_structured_handoff_required(true);
+            runtime.set_structured_handoff_required(true);
             let mut runtime_input = input.clone();
             let mut retries = 0;
             loop {
@@ -1343,7 +1224,7 @@ pub fn execute_graph(
                             },
                         ))?;
                         let started = Instant::now();
-                        let turn = guarded
+                        let turn = runtime
                             .run_turn(
                                 TurnRequest {
                                     worktree: &worktree_path,
@@ -1439,19 +1320,6 @@ pub fn execute_graph(
             }
         };
         let usage = usage.into_inner();
-        let mut trace = runtime.take_trace();
-        for entry in &mut trace {
-            entry.attempt = Some(run.steps[index].attempt);
-        }
-        append_bounded_trace(&mut run, trace);
-        for message in runtime.take_events() {
-            run.events.push(RunEvent {
-                run_id: run.id.clone(),
-                status: Status::Running,
-                occurred_at: utc_now(),
-                message: Some(message),
-            });
-        }
         if let Some(cancelled) = cancelled_run(repository, &run)? {
             return Ok(cancelled);
         }

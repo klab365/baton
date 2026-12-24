@@ -1,4 +1,5 @@
 use super::ConfiguredRuntime;
+use crate::process::ProcessGroup;
 use baton_core::{
     domain::{
         pipeline::RunTraceEntry,
@@ -236,16 +237,6 @@ fn read_capped(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
     (output, truncated)
 }
 
-// shortcut: kills the initial process group only; use an OS job object/subreaper if Pi tools may detach descendants.
-fn kill_process_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    #[cfg(not(unix))]
-    let _ = child.kill();
-}
-
 struct CollectedPiIo {
     stdout: Vec<u8>,
     stdout_truncated: bool,
@@ -255,7 +246,7 @@ struct CollectedPiIo {
 }
 
 fn collect_pi_io(
-    child: &mut std::process::Child,
+    child: &mut ProcessGroup,
     stdout: mpsc::Receiver<(Vec<u8>, bool)>,
     stderr: mpsc::Receiver<(Vec<u8>, bool)>,
     prompt: mpsc::Receiver<std::io::Result<()>>,
@@ -265,11 +256,11 @@ fn collect_pi_io(
     let (mut stdout_result, mut stderr_result, mut prompt_result) = (None, None, None);
     while stdout_result.is_none() || stderr_result.is_none() || prompt_result.is_none() {
         if cancelled() {
-            kill_process_tree(child);
+            child.kill_tree();
             return Err("Agent execution cancelled".into());
         }
         if Instant::now() >= deadline {
-            kill_process_tree(child);
+            child.kill_tree();
             return Err("Pi CLI descendants kept its output pipes open".into());
         }
         if stdout_result.is_none() {
@@ -432,7 +423,7 @@ fn provider_failure(
 }
 
 pub(super) fn execute(
-    runtime: &mut ConfiguredRuntime,
+    runtime: &ConfiguredRuntime,
     request: baton_core::ports::runtime::TurnRequest<'_>,
     cancelled: &dyn Fn() -> bool,
     observer: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
@@ -555,7 +546,7 @@ struct PiExecution<'a> {
 }
 
 fn execute_once(
-    runtime: &mut ConfiguredRuntime,
+    runtime: &ConfiguredRuntime,
     directory: &Path,
     agent: &Agent,
     input: &str,
@@ -592,11 +583,6 @@ fn execute_once(
         return Err("Agent execution cancelled".into());
     }
     let mut command = std::process::Command::new(&runtime.pi_command);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
     let mut system_prompt = agent.instructions.clone();
     let extension_dir =
         tempfile::tempdir().map_err(|error| format!("Could not prepare Pi extension: {error}"))?;
@@ -683,15 +669,14 @@ fn execute_once(
                     kind: "runtimeSetup".into(),
                     content: serde_json::json!({"agentId": agent.id, "runtime": "pi", "model": agent.model.as_ref().map(|model| format!("{}/{}", model.provider, model.model)), "allowedOutcomes": allowed_outcomes}).to_string(),
                 };
-    observer(setup_trace.clone())?;
-    runtime.trace.push(setup_trace);
+    observer(setup_trace)?;
     command
         .arg("--")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = spawn_with_retry(
-        || command.spawn(),
+        || ProcessGroup::spawn(&mut command),
         cancelled,
         |retry| {
             observer(RunTraceEntry {
@@ -721,7 +706,7 @@ fn execute_once(
     });
     let status = loop {
         if cancelled() {
-            kill_process_tree(&mut child);
+            child.kill_tree();
             let _ = child.wait();
             return Err("Agent execution cancelled".into());
         }
@@ -729,7 +714,7 @@ fn execute_once(
             .try_wait()
             .map_err(|error| format!("Could not wait for Pi CLI: {error}"))?
         {
-            kill_process_tree(&mut child);
+            child.kill_tree();
             break status;
         }
         thread::sleep(Duration::from_millis(25));

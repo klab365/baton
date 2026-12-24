@@ -5,8 +5,23 @@ use axum::{
     routing::{get, post},
 };
 use baton_core::domain::pipeline::{PipelineRun, StepRun};
-use baton_core::features::runs::{CancelRun, GetRun, ListRuns, RespondToRun};
+use baton_core::features::runs::{CancelRun, GetRun, ListRuns, RespondToRun, RunError};
 use serde_json::Value;
+
+impl From<RunError> for ApiError {
+    fn from(error: RunError) -> Self {
+        let status = match error {
+            RunError::NotFound => StatusCode::NOT_FOUND,
+            RunError::Conflict(_) => StatusCode::CONFLICT,
+            RunError::Invalid(_) => StatusCode::BAD_REQUEST,
+            RunError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self {
+            status,
+            message: error.to_string(),
+        }
+    }
+}
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -45,18 +60,7 @@ async fn detail(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let run = state
-        .mediator
-        .send(GetRun { id })
-        .await
-        .map_err(|error| ApiError {
-            status: if error.contains("No such file") {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            },
-            message: error,
-        })?;
+    let run = state.mediator.send(GetRun { id }).await?;
     run_response(run).map(Json)
 }
 
@@ -92,18 +96,7 @@ async fn cancel(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<PipelineRun>, ApiError> {
-    state
-        .mediator
-        .send(CancelRun { id })
-        .await
-        .map(Json)
-        .map_err(|message| {
-            if message.starts_with("Only running or waiting") {
-                ApiError::conflict(message)
-            } else {
-                ApiError::internal(message)
-            }
-        })
+    Ok(Json(state.mediator.send(CancelRun { id }).await?))
 }
 
 #[derive(serde::Deserialize)]
@@ -119,27 +112,15 @@ async fn human_action(
     Path(id): Path<String>,
     Json(action): Json<HumanAction>,
 ) -> Result<Json<PipelineRun>, ApiError> {
-    state
+    let run = state
         .mediator
         .send(RespondToRun {
             id,
             outcome: action.outcome,
             response: action.response,
         })
-        .await
-        .map(Json)
-        .map_err(|message| {
-            if message.contains("Run action is already in progress")
-                || message.contains("not waiting for a human")
-            {
-                ApiError::conflict(message)
-            } else {
-                ApiError {
-                    status: StatusCode::BAD_REQUEST,
-                    message,
-                }
-            }
-        })
+        .await?;
+    Ok(Json(run))
 }
 
 #[cfg(test)]

@@ -222,3 +222,93 @@ while kill -0 "$server_pid" 2>/dev/null; do sleep 0.05; done
     );
     original_request.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminating_the_server_stops_shell_steps_and_leaves_the_run_recoverable() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(project.join(".baton")).unwrap();
+    git(&project, &["init", "-q"]);
+    let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+    git(
+        &project,
+        &[
+            &identity[..],
+            &["commit", "--allow-empty", "-qm", "initial"],
+        ]
+        .concat(),
+    );
+    let pid_file = temp.path().join("step.pid");
+    common::write_config(
+        &project,
+        &json!({
+            "schemaVersion":7, "agents":[],
+            "pipelines":[{"id":"shell", "steps":[
+                {"id":"wait", "name":"Wait", "type":"shell", "timeoutSeconds":60,
+                 "command":format!("echo $$ > '{}'; sleep 60", pid_file.display()),
+                 "transitions":[{"outcome":"completed", "to":null}, {"outcome":"failed", "to":null}]}
+            ]}]
+        }),
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+    let vault = temp.path().join("vault");
+    let mut server = start_server(&project, &vault, port, temp.path());
+    wait_until(|| async { client.get(format!("{base}/api/runs")).send().await.is_ok() }).await;
+    let task: Value = client
+        .post(format!("{base}/api/tasks"))
+        .json(&json!({"title":"Stop", "description":"Stop", "pipelineId":"shell"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let start_url = format!("{base}/api/tasks/{}/runs", task["id"].as_str().unwrap());
+    let request = tokio::spawn(client.post(start_url).send());
+    let step_pid = || {
+        std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|pid| pid.trim().parse::<u32>().ok())
+    };
+    wait_until(|| async { step_pid().is_some() }).await;
+    let alive = |pid: u32| {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    let pid = step_pid().unwrap();
+    assert!(alive(pid));
+
+    let signalled = std::time::Instant::now();
+    let server_pid = server.0.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &server_pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(server.0.wait().unwrap().success());
+    assert!(signalled.elapsed() < Duration::from_secs(10));
+    wait_until(|| async { !alive(pid) }).await;
+    request.abort();
+
+    // The step was interrupted by the shutdown; it must not be recorded as an ordinary failure.
+    let run = std::fs::read_dir(project.join(".baton/runs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .unwrap();
+    let run: Value = serde_json::from_slice(&std::fs::read(run).unwrap()).unwrap();
+    assert_eq!(run["status"], "running");
+}
