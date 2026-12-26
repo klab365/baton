@@ -154,4 +154,4 @@ async function remove() {
 		{#key data.task.id}<TaskForm task={data.task} pipelines={data.project.config?.pipelines ?? []} />{/key}
 	</DetailPanel></div>
 </div>
-<ConfirmationDialog bind:open={confirm} title="Delete task and worktree?" {loading} onconfirm={remove}>This permanently deletes the task, its worktree, uncommitted changes, and Rig session data.</ConfirmationDialog>
+<ConfirmationDialog bind:open={confirm} title="Delete task and worktree?" {loading} onconfirm={remove}>This permanently deletes the task, its worktree and uncommitted changes. Pi session files are kept.</ConfirmationDialog>

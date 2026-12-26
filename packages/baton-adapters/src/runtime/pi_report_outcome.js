@@ -3,6 +3,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 export default function (pi) {
   const allowed = JSON.parse(process.env.BATON_PI_ALLOWED_OUTCOMES);
+  // Without configured outcomes the final answer is the handoff, so the turn must continue.
+  const terminate = process.env.BATON_PI_TERMINATE_ON_REPORT === "1";
   let reported = false;
   pi.registerTool({
     name: "get_structured_handoff",
@@ -27,13 +29,25 @@ export default function (pi) {
       summary: Type.String(),
       blocker_reason: Type.Optional(Type.String()),
       human_action: Type.Optional(Type.String()),
-      structured_handoff: Type.Optional(Type.Any()),
+      structured_handoff: Type.Object({
+        summary: Type.String({ minLength: 1 }),
+        findings: Type.Optional(Type.Array(Type.Object({
+          id: Type.String({ minLength: 1, description: "Stable ID, unique within this report" }),
+          status: Type.Union(["open", "resolved", "accepted"].map(value => Type.Literal(value))),
+          description: Type.String({ minLength: 1 }),
+        }))),
+        verification: Type.Optional(Type.Array(Type.Object({
+          description: Type.String({ minLength: 1 }),
+          result: Type.String({ minLength: 1 }),
+        }))),
+        nextAction: Type.Optional(Type.String()),
+      }),
     }),
     async execute(_id, params) {
       if (reported) throw new Error("An outcome was already reported");
       writeFileSync(process.env.BATON_PI_OUTCOME_FILE, JSON.stringify(params), { flag: "wx", mode: 0o600 });
       reported = true;
-      return { content: [{ type: "text", text: "Report submitted to Baton." }], details: {} };
+      return { content: [{ type: "text", text: "Report submitted to Baton." }], details: {}, terminate };
     },
   });
 }

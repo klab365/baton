@@ -2,6 +2,7 @@ use baton_core::{
     domain::pipeline::{PipelineRun, RunEvent, Status},
     features::pipeline_engine::{elapsed_ms, utc_now},
     ports::{
+        LeaseError, LoadError,
         runs::{RunActionLease, RunRepository},
         worktrees::WorktreeManager,
     },
@@ -166,10 +167,10 @@ struct FileRunActionLease {
 impl RunActionLease for FileRunActionLease {}
 
 impl RunRepository for FilesystemRunRepository {
-    fn acquire_action_lease(&self, id: &str) -> Result<Box<dyn RunActionLease>, String> {
+    fn acquire_action_lease(&self, id: &str) -> Result<Box<dyn RunActionLease>, LeaseError> {
         self.path(id)?;
         let lock = super::locks::try_lock(self.0.join(".baton/locks/run-actions").join(id))
-            .map_err(|()| "Run action is already in progress".to_owned())?;
+            .map_err(|()| LeaseError::Busy("Run action is already in progress".into()))?;
         Ok(Box::new(FileRunActionLease { _lock: lock }))
     }
 
@@ -197,10 +198,9 @@ impl RunRepository for FilesystemRunRepository {
     fn list(&self) -> Result<Vec<PipelineRun>, String> {
         FilesystemRunRepository::list(self)
     }
-    fn load(&self, id: &str) -> Result<PipelineRun, String> {
+    fn load(&self, id: &str) -> Result<PipelineRun, LoadError> {
         let _lock = self.repository_lock();
-        deserialize_run(&fs::read(self.path(id)?).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())
+        deserialize_run(&fs::read(self.path(id)?)?).map_err(|e| LoadError::Failed(e.to_string()))
     }
     fn publish(&self, event: &RunEvent) -> Result<(), String> {
         let _lock = self.repository_lock();

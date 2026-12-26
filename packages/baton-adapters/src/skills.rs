@@ -11,44 +11,6 @@ use std::{
 pub struct FilesystemSkillRepository {
     root: PathBuf,
 }
-fn parse_skill(source: &str) -> Result<(String, String, String), String> {
-    if !source.starts_with("---\n") && !source.starts_with("---\r\n") {
-        return Ok((String::new(), String::new(), source.to_string()));
-    }
-    let start = source.find('\n').unwrap() + 1;
-    let end = source[start..]
-        .find("\n---")
-        .map(|index| start + index)
-        .ok_or("Invalid SKILL.md frontmatter: missing closing delimiter")?;
-    let body_start = end + "\n---\n".len();
-    let lines = source[start..end].lines().collect::<Vec<_>>();
-    let mut description = String::new();
-    if let Some(index) = lines
-        .iter()
-        .position(|line| line.starts_with("description:"))
-    {
-        let value = lines[index]["description:".len()..].trim();
-        if matches!(value, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
-            let lines = lines[index + 1..]
-                .iter()
-                .take_while(|line| line.starts_with(' ') || line.is_empty())
-                .map(|line| line.trim_start())
-                .collect::<Vec<_>>();
-            description = if value.starts_with('>') {
-                lines.join(" ")
-            } else {
-                lines.join("\n")
-            };
-        } else {
-            description = value.trim_matches(['"', '\'']).to_string();
-        }
-    }
-    Ok((
-        description,
-        source[start..end].to_string(),
-        source[body_start..].to_string(),
-    ))
-}
 fn reject_symlink(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
@@ -59,6 +21,42 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.to_string()),
     }
+}
+fn render(skill: &Skill) -> String {
+    let frontmatter = if skill.metadata.is_empty() {
+        format!(
+            "name: {}\ndescription: |\n{}",
+            skill.id,
+            skill
+                .description
+                .lines()
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    } else {
+        skill.metadata.clone()
+    };
+    format!("---\n{frontmatter}\n---\n{}", skill.instructions)
+}
+/// Write a complete imported skill into a new directory.
+fn stage(root: &Path, skill: &Skill, files: &[DownloadedSkillFile]) -> Result<(), String> {
+    fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    fs::write(root.join("SKILL.md"), render(skill)).map_err(|error| error.to_string())?;
+    for file in files.iter().filter(|file| file.path != "SKILL.md") {
+        let relative = Path::new(&file.path);
+        if !relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(format!("Invalid imported skill file path {:?}", file.path));
+        }
+        let target = root.join(relative);
+        let parent = target.parent().ok_or("Imported skill file has no parent")?;
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        fs::write(target, &file.contents).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 impl FilesystemSkillRepository {
     pub fn new(project_dir: PathBuf) -> Self {
@@ -81,6 +79,18 @@ impl FilesystemSkillRepository {
         reject_symlink(&file)?;
         Ok(file)
     }
+    fn read(&self, name: &std::ffi::OsStr) -> Result<Option<Skill>, String> {
+        let id = name.to_str().ok_or("Skill ID must be UTF-8")?;
+        let file = self.file(id)?;
+        if !file.exists() {
+            return Ok(None);
+        }
+        let source = fs::read_to_string(&file)
+            .map_err(|e| format!("Could not read {}: {e}", file.display()))?;
+        let skill = baton_core::features::skills::parse_skill(&source, id.into())?;
+        baton_core::features::skills::validate(&skill)?;
+        Ok(Some(skill))
+    }
 }
 impl SkillRepository for FilesystemSkillRepository {
     fn list(&self) -> Result<Vec<Skill>, String> {
@@ -92,53 +102,30 @@ impl SkillRepository for FilesystemSkillRepository {
         let mut skills = Vec::new();
         for entry in fs::read_dir(&self.root).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
-            reject_symlink(&entry.path())?;
             if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
                 continue;
             }
-            let id = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| "Skill ID must be UTF-8")?;
-            let file = self.file(&id)?;
-            if !file.exists() {
-                continue;
+            // One unusable skill must not hide the others; agents assigned to it fail validation.
+            match self.read(&entry.file_name()) {
+                Ok(Some(skill)) => skills.push(skill),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(skill = %entry.path().display(), %error, "Skipping invalid skill");
+                }
             }
-            let instructions = fs::read_to_string(&file)
-                .map_err(|e| format!("Could not read {}: {e}", file.display()))?;
-            let (description, metadata, instructions) = parse_skill(&instructions)?;
-            let skill = Skill {
-                id,
-                description,
-                metadata,
-                instructions,
-            };
-            baton_core::features::skills::validate(&skill)?;
-            skills.push(skill);
         }
         skills.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(skills)
+    }
+    fn exists(&self, id: &str) -> Result<bool, String> {
+        Ok(self.file(id)?.exists())
     }
     fn save(&self, skill: &Skill) -> Result<(), String> {
         baton_core::features::skills::validate(skill)?;
         let file = self.file(&skill.id)?;
         let parent = file.parent().unwrap();
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let frontmatter = if skill.metadata.is_empty() {
-            format!(
-                "name: {}\ndescription: |\n{}",
-                skill.id,
-                skill
-                    .description
-                    .lines()
-                    .map(|line| format!("  {line}"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
-        } else {
-            skill.metadata.clone()
-        };
-        let instructions = format!("---\n{frontmatter}\n---\n{}", skill.instructions);
+        let instructions = render(skill);
         let temporary = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
         let result = (|| {
             let mut output = fs::OpenOptions::new()
@@ -156,33 +143,31 @@ impl SkillRepository for FilesystemSkillRepository {
         result
     }
     fn save_imported(&self, skill: &Skill, files: &[DownloadedSkillFile]) -> Result<(), String> {
-        self.save(skill)?;
-        let root = self.file(&skill.id)?.parent().unwrap().to_path_buf();
-        for file in files {
-            let relative = Path::new(&file.path);
-            if relative.is_absolute()
-                || relative
-                    .components()
-                    .any(|part| matches!(part, std::path::Component::ParentDir))
-            {
-                return Err(format!("Invalid imported skill file path {:?}", file.path));
+        baton_core::features::skills::validate(skill)?;
+        let target = self.file(&skill.id)?.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&self.root).map_err(|error| error.to_string())?;
+        // Stage beside the skills directory: same filesystem, but never listed as a skill.
+        let staging = self
+            .root
+            .with_file_name(format!(".skill-import-{}", uuid::Uuid::new_v4()));
+        let (staged, previous) = (staging.join("new"), staging.join("old"));
+        let result = stage(&staged, skill, files).and_then(|()| {
+            let replaces = target.exists();
+            if replaces {
+                fs::rename(&target, &previous).map_err(|error| error.to_string())?;
             }
-            if file.path == "SKILL.md" {
-                continue;
-            }
-            let target = root.join(relative);
-            let parent = target.parent().ok_or("Imported skill file has no parent")?;
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-            fs::write(target, &file.contents).map_err(|error| error.to_string())?;
+            fs::rename(&staged, &target).map_err(|error| {
+                if replaces {
+                    let _ = fs::rename(&previous, &target);
+                }
+                error.to_string()
+            })
+        });
+        // Keep the directory if restoring the previous version failed.
+        if result.is_ok() || !previous.exists() {
+            let _ = fs::remove_dir_all(&staging);
         }
-        Ok(())
-    }
-    fn replace_imported(&self, skill: &Skill, files: &[DownloadedSkillFile]) -> Result<(), String> {
-        let directory = self.file(&skill.id)?.parent().unwrap().to_path_buf();
-        if directory.exists() {
-            fs::remove_dir_all(&directory).map_err(|error| error.to_string())?;
-        }
-        self.save_imported(skill, files)
+        result
     }
     fn delete(&self, id: &str) -> Result<(), String> {
         let file = self.file(id)?;
@@ -267,12 +252,53 @@ mod tests {
         );
     }
     #[test]
-    fn reads_folded_frontmatter_description() {
-        let source = "---\nname: ponytail\ndescription: >\n  Lazy senior dev mode.\n  Keep changes small.\nlicense: MIT\n---\nInstructions";
-        let (description, metadata, instructions) = parse_skill(source).unwrap();
-        assert_eq!(description, "Lazy senior dev mode. Keep changes small.");
-        assert!(metadata.contains("license: MIT"));
-        assert_eq!(instructions, "Instructions");
+    fn failed_import_keeps_the_existing_skill() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = FilesystemSkillRepository::new(temp.path().into());
+        let skill = |instructions: &str| Skill {
+            id: "bundle".into(),
+            description: "A bundle".into(),
+            metadata: String::new(),
+            instructions: instructions.into(),
+        };
+        let file = |path: &str| DownloadedSkillFile {
+            path: path.into(),
+            contents: b"data".to_vec(),
+        };
+        repo.save_imported(&skill("old"), &[file("old.md")])
+            .unwrap();
+        assert!(
+            repo.save_imported(&skill("new"), &[file("../escape")])
+                .is_err()
+        );
+        assert_eq!(repo.list().unwrap()[0].instructions, "old");
+        repo.save_imported(&skill("new"), &[file("new.md")])
+            .unwrap();
+        assert_eq!(repo.list().unwrap()[0].instructions, "new");
+        let directory = temp.path().join(".agents/skills/bundle");
+        assert!(directory.join("new.md").exists() && !directory.join("old.md").exists());
+        assert_eq!(
+            fs::read_dir(temp.path().join(".agents")).unwrap().count(),
+            1
+        );
+    }
+    #[test]
+    fn invalid_skills_do_not_hide_valid_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = FilesystemSkillRepository::new(temp.path().into());
+        for (id, source) in [
+            ("unterminated", "---\nname: x"),
+            ("closed-at-end", "---\nname: x\n---"),
+            ("valid", "---\nname: valid\n---\nInstructions"),
+        ] {
+            let directory = temp.path().join(".agents/skills").join(id);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("SKILL.md"), source).unwrap();
+        }
+        let ids: Vec<_> = repo.list().unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, ["valid"]);
+        assert!(repo.exists("unterminated").unwrap());
+        assert!(!repo.exists("absent").unwrap());
     }
     #[test]
     fn ignores_skill_directories_without_a_skill_file() {

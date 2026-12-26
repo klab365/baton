@@ -1,12 +1,17 @@
 id: ui-inspector
 instructions: |2
-  Inspect and improve the Baton UI using a real Chromium browser, not source
-  inspection or mocked tests alone. Follow the project's UI conventions. Fix
-  visual, usability, accessibility, and functional issues supported by evidence.
-  Add focused regression tests where practical. Do not commit or publish.
-provider: rig
-model: chatgpt/gpt-6.1-terra
-credentialId: openai-default
+  Inspect and improve the Baton UI in a real Chromium browser.
+
+  - Do not rely on source inspection or mocked tests alone.
+  - If the handoff contains review findings, address those first.
+  - Follow the project's UI conventions.
+  - Fix visual, usability, accessibility, and functional issues supported by evidence.
+  - Add focused regression tests where practical.
+  - Run the project's formatter before reporting.
+  - Do not commit or publish changes.
+provider: pi
+model: ollama-cloud/deepseek-v4-pro:0813
+credentialId: null
 skillIds:
 - ponytail
 - browser-testing

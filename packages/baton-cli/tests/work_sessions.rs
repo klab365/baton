@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use baton_cli::work::application::{WorkApplication, WorkCommand};
 use serde_json::{Value, json};

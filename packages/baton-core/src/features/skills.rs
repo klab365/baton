@@ -59,23 +59,32 @@ pub fn validate(skill: &Skill) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn parse_skill(source: &str, id: String) -> Result<Skill, String> {
-    let Some(after_open) = source
+/// Split optional frontmatter from the body. The closing delimiter may end the file.
+fn split_frontmatter(source: &str) -> Result<Option<(&str, &str)>, String> {
+    let Some(rest) = source
         .strip_prefix("---\n")
         .or_else(|| source.strip_prefix("---\r\n"))
     else {
+        return Ok(None);
+    };
+    rest.split_once("\n---\n")
+        .or_else(|| rest.split_once("\r\n---\r\n"))
+        .or_else(|| {
+            rest.strip_suffix("\r\n---")
+                .or_else(|| rest.strip_suffix("\n---"))
+                .map(|frontmatter| (frontmatter, ""))
+        })
+        .map(Some)
+        .ok_or_else(|| "Invalid SKILL.md frontmatter: missing closing --- delimiter".into())
+}
+pub fn parse_skill(source: &str, id: String) -> Result<Skill, String> {
+    let Some((frontmatter, instructions)) = split_frontmatter(source)? else {
         return Ok(Skill {
             id,
             description: String::new(),
             metadata: String::new(),
             instructions: source.into(),
         });
-    };
-    let Some((frontmatter, instructions)) = after_open
-        .split_once("\n---\n")
-        .or_else(|| after_open.split_once("\r\n---\r\n"))
-    else {
-        return Err("Invalid SKILL.md frontmatter: missing closing --- delimiter".into());
     };
     let lines: Vec<_> = frontmatter.lines().collect();
     let description = lines
@@ -107,22 +116,7 @@ pub fn parse_skill(source: &str, id: String) -> Result<Skill, String> {
     })
 }
 fn instruction_body(contents: &str) -> Result<&str, String> {
-    if !contents.starts_with("---") {
-        return Ok(contents);
-    }
-    let Some(after_open) = contents
-        .strip_prefix("---\n")
-        .or_else(|| contents.strip_prefix("---\r\n"))
-    else {
-        return Ok(contents);
-    };
-    let Some((_, body)) = after_open
-        .split_once("\n---\n")
-        .or_else(|| after_open.split_once("\r\n---\r\n"))
-    else {
-        return Err("Invalid SKILL.md frontmatter: missing closing --- delimiter".into());
-    };
-    Ok(body)
+    Ok(split_frontmatter(contents)?.map_or(contents, |(_, body)| body))
 }
 pub fn resolve(
     agent: &crate::domain::project::Agent,
@@ -158,10 +152,8 @@ async fn save_handler(
     validate(&command.skill).map_err(SkillError::Validation)?;
     let exists = repository
         .0
-        .list()
-        .map_err(SkillError::Storage)?
-        .iter()
-        .any(|skill| skill.id == command.skill.id);
+        .exists(&command.skill.id)
+        .map_err(SkillError::Storage)?;
     if command.update && !exists {
         return Err(SkillError::NotFound);
     }
@@ -194,19 +186,15 @@ async fn import_handler(
     validate(&skill).map_err(SkillError::Validation)?;
     let exists = repository
         .0
-        .list()
-        .map_err(SkillError::Storage)?
-        .iter()
-        .any(|existing| existing.id == skill.id);
+        .exists(&skill.id)
+        .map_err(SkillError::Storage)?;
     if exists && !command.overwrite {
         return Err(SkillError::Conflict("Skill ID already exists".into()));
     }
-    if exists {
-        repository.0.replace_imported(&skill, &downloaded.files)
-    } else {
-        repository.0.save_imported(&skill, &downloaded.files)
-    }
-    .map_err(SkillError::Storage)
+    repository
+        .0
+        .save_imported(&skill, &downloaded.files)
+        .map_err(SkillError::Storage)
 }
 #[medi_handler]
 async fn delete_handler(
@@ -233,10 +221,8 @@ async fn delete_handler(
     }
     if !repository
         .0
-        .list()
-        .map_err(SkillError::Storage)?
-        .iter()
-        .any(|skill| skill.id == command.id)
+        .exists(&command.id)
+        .map_err(SkillError::Validation)?
     {
         return Err(SkillError::NotFound);
     }
@@ -260,6 +246,17 @@ mod import_tests {
         assert!(skill.metadata.contains("argument-hint: [lite|full|ultra]"));
         assert!(skill.metadata.contains("license: MIT"));
         assert_eq!(skill.instructions, "Instructions go here.\n");
+    }
+
+    #[test]
+    fn closing_delimiter_may_end_the_file() {
+        for source in ["---\nname: é\n---", "---\r\nname: é\r\n---"] {
+            let skill = parse_skill(source, "x".into()).unwrap();
+            assert_eq!(skill.metadata, "name: é");
+            assert!(skill.instructions.is_empty());
+            assert!(validate(&skill).is_err());
+        }
+        assert!(parse_skill("---\nname: x", "x".into()).is_err());
     }
 }
 

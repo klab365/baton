@@ -1,7 +1,7 @@
 [tools]
-bun = "latest"
-pi = "latest"
-rust = "stable"
+bun = "1.4.4"
+pi = "1.11.0"
+rust = { version = "1.99.1", profile = "minimal", components = ["rustfmt", "clippy"] }
 
 [env]
 _.file = ".env"

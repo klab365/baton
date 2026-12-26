@@ -3,7 +3,10 @@ use crate::{
         pipeline::{PipelineRun, Status, transitions::route},
         project::{Outcome, ProjectConfig},
     },
-    features::pipeline_engine::{elapsed_ms, execute_graph, publish, utc_now},
+    features::{
+        pipeline_engine::{elapsed_ms, execute_graph, publish, utc_now},
+        runs::RunError,
+    },
     ports::{
         runs::RunRepository,
         runtime::{AgentRuntime, MAX_HANDOFF_BYTES},
@@ -58,10 +61,10 @@ pub fn prepare_human_resume(
     outcome: Outcome,
     response: &str,
     repository: &dyn RunRepository,
-) -> Result<(ProjectConfig, PipelineRun), String> {
+) -> Result<(ProjectConfig, PipelineRun), RunError> {
     let mut run = repository.load(id)?;
     if run.status != Status::WaitingHuman {
-        return Err("Run is not waiting for a human".into());
+        return Err(RunError::Conflict("Run is not waiting for a human".into()));
     }
     if !matches!(
         outcome,

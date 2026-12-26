@@ -451,13 +451,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let first = ensure_project_identity(root.path()).unwrap();
         assert_eq!(ensure_project_identity(root.path()).unwrap(), first);
-        let credentials = crate::credentials::FilesystemCredentialRepository::for_project_in(
-            root.path(),
-            root.path(),
-        )
-        .unwrap();
         assert_eq!(
-            credentials.root_path(),
+            crate::storage::project_directory_in(root.path(), root.path()).unwrap(),
             root.path().join("projects").join(first)
         );
 

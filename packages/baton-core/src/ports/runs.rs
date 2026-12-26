@@ -1,6 +1,6 @@
 use crate::{
     domain::pipeline::{PipelineRun, RunEvent},
-    ports::worktrees::WorktreeManager,
+    ports::{LeaseError, LoadError, worktrees::WorktreeManager},
 };
 
 pub trait RunActionLease: Send {}
@@ -11,7 +11,7 @@ impl RunActionLease for UnlockedRunActionLease {}
 pub trait RunRepository: Send + Sync {
     /// Serialize mutations such as human actions, activity observations, and cancellation.
     /// Implementations may fail fast when another mutation currently holds the lease.
-    fn acquire_action_lease(&self, _id: &str) -> Result<Box<dyn RunActionLease>, String> {
+    fn acquire_action_lease(&self, _id: &str) -> Result<Box<dyn RunActionLease>, LeaseError> {
         Ok(Box::new(UnlockedRunActionLease))
     }
     fn worktree_manager(&self) -> Result<Box<dyn WorktreeManager>, String> {
@@ -19,7 +19,7 @@ pub trait RunRepository: Send + Sync {
     }
     fn create(&self, run: &PipelineRun) -> Result<(), String>;
     fn save(&self, run: &PipelineRun) -> Result<(), String>;
-    fn load(&self, id: &str) -> Result<PipelineRun, String>;
+    fn load(&self, id: &str) -> Result<PipelineRun, LoadError>;
     fn list(&self) -> Result<Vec<PipelineRun>, String>;
     /// Durable publication point for future live-update consumers.
     fn publish(&self, _event: &RunEvent) -> Result<(), String> {

@@ -65,11 +65,6 @@ async fn web_fallback(OriginalUri(uri): OriginalUri) -> impl IntoResponse {
     )
 }
 use baton_adapters::{
-    credentials::{
-        FilesystemCredentialRepository, LocalCredentialTypeCatalog,
-        chatgpt_auth::ChatGptAuthManager, connection_test::LocalConnectionTester,
-        copilot_auth::CopilotAuthManager, model_catalog::RigCredentialModelCatalog,
-    },
     repositories::{
         filesystem_run::FilesystemRunRepository, filesystem_task::FilesystemTaskRepository,
         yaml_project_config::YamlProjectConfigRepository as FilesystemProjectConfigRepository,
@@ -79,8 +74,8 @@ use baton_adapters::{
 use baton_core::{
     features::{runs::RunFeatureResources, tasks::TaskFeatureResources},
     ports::{
-        project_config::ProjectConfigRepository, runs::RunRepository, runtime::AgentRuntimeFactory,
-        tasks::TaskRepository,
+        LeaseError, LoadError, project_config::ProjectConfigRepository, runs::RunRepository,
+        runtime::AgentRuntimeFactory, tasks::TaskRepository,
     },
 };
 
@@ -88,9 +83,6 @@ use baton_core::{
 pub struct AppState {
     project_dir: Arc<PathBuf>,
     mediator: Arc<mediator::ServerMediator>,
-    pub(crate) chatgpt_auth: ChatGptAuthManager,
-    pub(crate) copilot_auth: CopilotAuthManager,
-    pub(crate) credential_operations: Arc<tokio::sync::Mutex<()>>,
     pub(crate) run_updates: tokio::sync::broadcast::Sender<String>,
 }
 
@@ -102,23 +94,8 @@ impl AppState {
         runs.recover_interrupted()
             .unwrap_or_else(|error| panic!("failed to recover interrupted runs: {error}"));
         let repository: Arc<dyn ProjectConfigRepository> = Arc::new(repository);
-        let credential_store = FilesystemCredentialRepository::for_project(&project_dir)
-            .expect("local credential storage path must be available");
-        let auth_root = credential_store.root_path().to_path_buf();
-        let chatgpt_auth = ChatGptAuthManager::new(auth_root.clone());
-        let copilot_auth = CopilotAuthManager::new(auth_root.clone());
-        let credentials: Arc<dyn baton_core::ports::credentials::CredentialRepository> =
-            Arc::new(credential_store);
-        let credential_types: Arc<dyn baton_core::ports::credentials::CredentialTypeCatalog> =
-            Arc::new(LocalCredentialTypeCatalog);
-        let credential_models: Arc<dyn baton_core::ports::credentials::CredentialModelCatalog> =
-            Arc::new(RigCredentialModelCatalog {
-                auth_root: auth_root.clone(),
-            });
-        let credential_tests = Arc::new(LocalConnectionTester {
-            copilot: copilot_auth.clone(),
-            auth_root: auth_root.clone(),
-        });
+        let auth_root = baton_adapters::storage::project_directory(&project_dir)
+            .expect("local project storage path must be available");
         let (run_updates, _) = tokio::sync::broadcast::channel(256);
         let task_repository: Arc<dyn TaskRepository> = Arc::new(NotifyingTaskRepository {
             inner: FilesystemTaskRepository(project_dir.clone()),
@@ -130,7 +107,6 @@ impl AppState {
         });
         let runtime_factory: Arc<dyn AgentRuntimeFactory> = Arc::new(ConfiguredRuntimeFactory {
             project_dir: project_dir.clone(),
-            credentials: credentials.clone(),
             auth_root,
         });
         let skills: Arc<dyn baton_core::ports::skills::SkillRepository> = Arc::new(
@@ -179,10 +155,6 @@ impl AppState {
         };
         let mediator = Arc::new(mediator::new(
             repository.clone(),
-            credentials,
-            credential_types,
-            credential_models,
-            credential_tests,
             task_resources,
             run_resources,
             skills,
@@ -191,9 +163,6 @@ impl AppState {
         Self {
             project_dir: Arc::new(project_dir),
             mediator,
-            chatgpt_auth,
-            copilot_auth,
-            credential_operations: Arc::new(tokio::sync::Mutex::new(())),
             run_updates,
         }
     }
@@ -211,7 +180,7 @@ impl TaskRepository for NotifyingTaskRepository {
     ) -> Result<Box<dyn baton_core::ports::tasks::TaskOperationLease>, String> {
         self.inner.acquire_operation_lease(id)
     }
-    fn load(&self, id: &str) -> Result<baton_core::domain::tasks::Task, String> {
+    fn load(&self, id: &str) -> Result<baton_core::domain::tasks::Task, LoadError> {
         self.inner.load(id)
     }
     fn list(&self) -> Result<Vec<baton_core::domain::tasks::Task>, String> {
@@ -238,7 +207,7 @@ impl RunRepository for NotifyingRunRepository {
     fn acquire_action_lease(
         &self,
         id: &str,
-    ) -> Result<Box<dyn baton_core::ports::runs::RunActionLease>, String> {
+    ) -> Result<Box<dyn baton_core::ports::runs::RunActionLease>, LeaseError> {
         self.inner.acquire_action_lease(id)
     }
     fn worktree_manager(
@@ -256,7 +225,7 @@ impl RunRepository for NotifyingRunRepository {
         let _ = self.updates.send(run.id.clone());
         Ok(())
     }
-    fn load(&self, id: &str) -> Result<baton_core::domain::pipeline::PipelineRun, String> {
+    fn load(&self, id: &str) -> Result<baton_core::domain::pipeline::PipelineRun, LoadError> {
         self.inner.load(id)
     }
     fn list(&self) -> Result<Vec<baton_core::domain::pipeline::PipelineRun>, String> {
@@ -276,7 +245,6 @@ pub fn router(state: AppState) -> Router {
         .merge(routes::project::router())
         .merge(routes::agents::router())
         .merge(routes::skills::router())
-        .merge(routes::credentials::router())
         .merge(routes::tasks::router())
         .merge(routes::pipelines::router())
         .merge(routes::runs::router())
@@ -315,13 +283,7 @@ pub fn lock_project_process(project_dir: &std::path::Path) -> anyhow::Result<Pro
     }
     let id = baton_adapters::repositories::yaml_project_config::ensure_project_identity(&project)
         .map_err(anyhow::Error::msg)?;
-    let base = match std::env::var_os("BATON_CREDENTIAL_DIR") {
-        Some(base) => PathBuf::from(base),
-        None => PathBuf::from(
-            std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME is not set"))?,
-        )
-        .join(".local/share/baton/credentials"),
-    };
+    let base = baton_adapters::storage::base_directory().map_err(anyhow::Error::msg)?;
     let locks = base.join("project-locks");
     std::fs::create_dir_all(&locks)?;
     let identity = options.open(locks.join(format!("{id}.lock")))?;
@@ -357,9 +319,36 @@ pub async fn serve_with_project_lock(
     ));
     tokio::select! {
         result = axum::serve(listener, app).into_future() => result?,
-        result = tokio::signal::ctrl_c() => result?,
+        result = shutdown_signal() => {
+            result?;
+            baton_adapters::process::terminate_all();
+        }
     }
     Ok(())
+}
+
+/// Resolves on Ctrl-C or, on Unix, SIGTERM.
+pub async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
+/// Run a Baton process without waiting indefinitely for blocked run threads on exit.
+pub fn block_on(main: impl Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(main);
+    // Short blocking work such as configuration writes gets a moment to finish.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
 }
 
 async fn request_boundary(

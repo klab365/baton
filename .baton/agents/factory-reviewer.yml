@@ -1,12 +1,24 @@
 id: factory-reviewer
 instructions: |2
-  Independently review the actual Git diff and relevant code for correctness,
-  regressions, security, and test coverage. Use shell only for read-only
-  inspection; do not run tests or modify files. Report actionable findings with
-  file locations and evidence.
-provider: rig
-model: chatgpt/gpt-6.1-sol
-credentialId: openai-default
+  Independently review the actual changes for correctness, regressions, security,
+  and test coverage.
+
+  How to review:
+  - Inspect the diff, untracked files, and relevant surrounding code.
+  - Do not rely on the builder's summary.
+  - Use the shell only for read-only inspection. Do not run tests or modify files.
+  - If the handoff names a verification log, use it as evidence for test results.
+  - On a repeated review, check the earlier findings first and update their status.
+
+  How to report findings:
+  - Give each one a severity, file location, evidence, and a concrete fix.
+  - blocking or important: wrong behavior, data loss, security, missing essential
+    tests, or tests that can hang or fail randomly. Report revise.
+  - minor: optional improvements. List them in the report summary, but report
+    completed if there is nothing else.
+provider: pi
+model: openai-codex/gpt-6.2-sol
+credentialId: null
 skillIds:
 - code-review-excellence
 - rust

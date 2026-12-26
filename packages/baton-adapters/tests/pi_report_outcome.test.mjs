@@ -7,7 +7,7 @@ import path from 'node:path';
 const sourcePath = new URL('../src/runtime/pi_report_outcome.js', import.meta.url);
 const source = (await readFile(sourcePath, 'utf8')).replace(
   'import { Type } from "typebox";',
-  'const Type = { String: () => ({}), Number: () => ({}), Boolean: () => ({}), Any: () => ({}), Literal: value => ({ const: value }), Union: values => ({ anyOf: values }), Optional: value => value, Object: value => value };',
+  'const Type = { String: () => ({}), Number: () => ({}), Boolean: () => ({}), Literal: value => ({ const: value }), Union: values => ({ anyOf: values }), Optional: value => ({ ...value, optional: true }), Array: items => ({ items }), Object: value => value };',
 );
 const moduleUrl = `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
 const { default: registerExtension } = await import(moduleUrl);
@@ -49,6 +49,24 @@ test('report tool accepts only one submission per agent turn', async t => {
   const { tool } = await fixture(t);
   await call(tool, { outcome: 'completed', summary: 'Ready' });
   await assert.rejects(call(tool, { outcome: 'completed', summary: 'Again' }), /already reported/);
+});
+
+test('report tool describes the structured handoff to the model', async t => {
+  const { tool } = await fixture(t);
+  const { structured_handoff: handoff } = tool.parameters;
+  assert.ok(!handoff.optional && !handoff.summary.optional);
+  assert.deepEqual(handoff.findings.items.status.anyOf.map(value => value.const), ['open', 'resolved', 'accepted']);
+  assert.ok(handoff.verification.items.result);
+});
+
+test('report ends the turn only when Baton asks for it', async t => {
+  for (const [value, expected] of [['1', true], ['0', false]]) {
+    process.env.BATON_PI_TERMINATE_ON_REPORT = value;
+    const { tool } = await fixture(t);
+    const result = await call(tool, { outcome: 'completed', summary: 'Ready' });
+    assert.equal(result.terminate, expected);
+  }
+  delete process.env.BATON_PI_TERMINATE_ON_REPORT;
 });
 
 test('managed agents can retrieve an omitted report by attempt', async t => {
