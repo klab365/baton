@@ -7,10 +7,9 @@ async function loadJson<T>(fetcher: typeof fetch, path: string): Promise<T> {
 }
 
 export const load: PageLoad = async ({ fetch }) => {
-	const [tasks, runs, credentials] = await Promise.all([
+	const [tasks, runs] = await Promise.all([
 		loadJson<unknown[]>(fetch, "/api/tasks"),
 		loadJson<unknown[]>(fetch, "/api/runs"),
-		loadJson<unknown[]>(fetch, "/api/credentials"),
 	]);
-	return { tasks, runs, credentials };
+	return { tasks, runs };
 };

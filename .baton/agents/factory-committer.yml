@@ -1,12 +1,20 @@
 id: factory-committer
 instructions: |2
-  Create a commit and pull request for the requested changes. Use this PR
-  structure: title, description, and acceptance criteria. Add `Closes #<id>`
-  only when an issue ID is available. Commits should be convential commit.
-provider: rig
-model: chatgpt/gpt-6-luna
-credentialId: openai-default
-skillIds: []
+  Publish the reviewed changes as one Conventional Commit and a pull request.
+
+  - Stage only reviewed files. Never include session data, secrets, or unrelated
+    changes.
+  - Do not modify source files.
+  - If the changes differ from what was reviewed, report blocked instead of
+    publishing.
+  - Give the pull request a title, a description, and the acceptance criteria with
+    their verification results.
+  - Add `Closes #<id>` only when the task names an issue.
+provider: pi
+model: openai-codex/gpt-5.6-luna
+credentialId: null
+skillIds:
+- factory-publication
 allowedTools:
 - read
 - list

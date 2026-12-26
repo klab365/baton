@@ -7,3 +7,5 @@ publish = false
 
 [lib]
 path = "release.rs"
+test = false
+doctest = false

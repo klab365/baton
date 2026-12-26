@@ -83,8 +83,13 @@ fn add_decimal_costs(left: &str, right: &str) -> Option<String> {
     })
 }
 
-/// Totals estimates only when every persisted attempt has a complete comparable cost.
+/// Totals estimates only when every agent attempt has a complete comparable cost.
+/// Shell and human steps have no agent, use no model and therefore cost nothing.
 pub fn usage_summary(steps: &[StepRun]) -> Value {
+    let steps: Vec<_> = steps
+        .iter()
+        .filter(|step| !step.agent_id.is_empty())
+        .collect();
     let unavailable =
         || json!({"cost":null,"currency":null,"priceUnit":null,"coverage":"unavailable"});
     let Some(first) = steps
@@ -164,6 +169,25 @@ mod tests {
             "input":null, "output":null, "error":null,
             "usage":{"estimatedCost":cost,"currency":currency,"priceUnit":unit,"coverage":"complete"}
         })).unwrap()
+    }
+
+    #[test]
+    fn steps_without_an_agent_do_not_hide_the_total() {
+        let mut shell = step("0", "USD", "perMillionTokens");
+        shell.agent_id.clear();
+        shell.usage = None;
+        let agent = step("0.1", "USD", "perMillionTokens");
+        assert_eq!(
+            usage_summary(&[shell.clone(), agent.clone()])["cost"],
+            "0.1"
+        );
+        let mut unreported = agent.clone();
+        unreported.usage = None;
+        assert_eq!(
+            usage_summary(&[agent, unreported])["coverage"],
+            "unavailable"
+        );
+        assert_eq!(usage_summary(&[shell])["coverage"], "unavailable");
     }
 
     #[test]

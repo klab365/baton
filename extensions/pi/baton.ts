@@ -79,18 +79,20 @@ function listRecords(value: unknown, page: number): string {
 
 function formatInsights(steps: Record<string, unknown>[]) {
 	const executed = steps.filter((step) => step.status !== "pending" || Number(step.attempt) > 0);
+	// Shell and human steps have no agent and use no model.
+	const modelSteps = executed.filter((step) => step.agentId !== "");
 	const retries = executed.reduce((count, step, index) => count + (executed.slice(0, index).some((prior) => prior.stepId === step.stepId) ? 1 : 0), 0);
 	const total = (key: string) => {
-		const values = executed.map((step) => (step.usage as Record<string, unknown> | undefined)?.[key]).filter((value): value is number => typeof value === "number");
-		return `${values.length ? values.reduce((sum, value) => sum + value, 0) : "unavailable"} (${values.length === 0 ? "unavailable" : values.length === executed.length ? "complete" : "partial"})`;
+		const values = modelSteps.map((step) => (step.usage as Record<string, unknown> | undefined)?.[key]).filter((value): value is number => typeof value === "number");
+		return `${values.length ? values.reduce((sum, value) => sum + value, 0) : "unavailable"} (${values.length === 0 ? "unavailable" : values.length === modelSteps.length ? "complete" : "partial"})`;
 	};
 	const durations = executed.map((step) => step.durationMs).filter((value): value is number => typeof value === "number");
-	const prices = executed.flatMap((step) => {
+	const prices = modelSteps.flatMap((step) => {
 		const usage = step.usage as Record<string, unknown> | undefined;
 		const value = usage?.estimatedCost;
 		return typeof value === "string" && value.trim() && Number.isFinite(Number(value)) ? [{ value, source: usage?.priceSource, checked: usage?.priceCheckedAt, currency: usage?.currency, unit: usage?.priceUnit, coverage: usage?.coverage }] : [];
 	});
-	const comparable = prices.length === executed.length && executed.length > 0 && prices.every((price) => price.coverage === "complete" && typeof price.currency === "string" && price.currency === prices[0]?.currency && typeof price.unit === "string" && price.unit === prices[0]?.unit);
+	const comparable = prices.length === modelSteps.length && modelSteps.length > 0 && prices.every((price) => price.coverage === "complete" && typeof price.currency === "string" && price.currency === prices[0]?.currency && typeof price.unit === "string" && price.unit === prices[0]?.unit);
 	const decimalParts = prices.map((price) => /^(\d+)(?:\.(\d+))?$/.exec(price.value));
 	const scale = decimalParts.length && decimalParts.every(Boolean) ? Math.max(...decimalParts.map((part) => part![2]?.length ?? 0)) : -1;
 	const digits = scale < 0 ? "" : decimalParts.reduce((sum, part) => sum + BigInt(part![1] + (part![2] ?? "").padEnd(scale, "0")), 0n).toString().padStart(scale + 1, "0");

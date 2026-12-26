@@ -3,10 +3,21 @@ name = "baton-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+autotests = false
+
+[[bin]]
+name = "baton-server"
+path = "src/main.rs"
+test = false
 
 [[bin]]
 name = "generate-types"
 path = "src/generate_types.rs"
+test = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [dependencies]
 medi-rs.workspace = true

@@ -15,6 +15,7 @@ type Usage = {
 	priceCheckedAt?: string | null;
 };
 type RunStep = {
+	agentId?: string;
 	stepId: string;
 	attempt: number;
 	status: string;
@@ -36,14 +37,12 @@ export function runInsights(
 	const steps = allSteps.filter(
 		(step) => step.status !== "pending" || step.attempt > 0,
 	);
-	const coverage = (count: number): Coverage =>
-		count === 0
-			? "unavailable"
-			: count === steps.length
-				? "complete"
-				: "partial";
+	// Shell and human steps have no agent and use no model.
+	const modelSteps = steps.filter((step) => step.agentId !== "");
+	const coverage = (count: number, expected = modelSteps.length): Coverage =>
+		count === 0 ? "unavailable" : count === expected ? "complete" : "partial";
 	const metric = (key: keyof Usage) => {
-		const values = steps
+		const values = modelSteps
 			.map((step) => step.usage?.[key])
 			.filter((value): value is number => typeof value === "number");
 		return {
@@ -58,7 +57,7 @@ export function runInsights(
 		.filter((value): value is number => typeof value === "number");
 	const validCost = (value: string | null | undefined) =>
 		value?.trim() !== "" && value != null && Number.isFinite(Number(value));
-	const costObservations = steps.flatMap((step) => {
+	const costObservations = modelSteps.flatMap((step) => {
 		const usage = step.usage;
 		const value = usage?.estimatedCost;
 		if (!usage || typeof value !== "string" || !validCost(value)) return [];
@@ -82,8 +81,8 @@ export function runInsights(
 	const cacheRead = metric("cacheReadTokens");
 	const cacheWrite = metric("cacheWriteTokens");
 	const comparable =
-		costObservations.length === steps.length &&
-		steps.length > 0 &&
+		costObservations.length === modelSteps.length &&
+		modelSteps.length > 0 &&
 		costObservations.every(
 			(item) =>
 				item.coverage === "complete" &&
@@ -134,7 +133,7 @@ export function runInsights(
 		durationMs: durations.length
 			? durations.reduce((sum, value) => sum + value, 0)
 			: null,
-		durationCoverage: coverage(durations.length),
+		durationCoverage: coverage(durations.length, steps.length),
 		inputTokens: input.value,
 		inputTokenCoverage: input.coverage,
 		outputTokens: output.value,

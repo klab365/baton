@@ -7,9 +7,7 @@ instructions: 'You are the planning agent. Inspect the task, relevant files and 
   Do not invent requirements. When finished call report_outcome exactly once: completed
   if the plan is ready for implementation, or blocked if critical information is missing.
   When blocked, include specific questions for the user in the handoff.'
-provider: rig
-model: chatgpt/gpt-6.1-terra
-credentialId: openai-default
+provider: pi
 skillIds:
 - concise-planning
 allowedTools:

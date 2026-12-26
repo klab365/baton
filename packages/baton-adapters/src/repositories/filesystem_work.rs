@@ -1,13 +1,43 @@
 //! Private state and OS lock for standalone Work invocations; no server/project-identity lock.
 use baton_core::{
-    domain::pipeline::PipelineRun,
-    ports::runs::{RunActionLease, RunRepository},
+    domain::pipeline::{PipelineRun, Status},
+    ports::{
+        LeaseError, LoadError,
+        runs::{RunActionLease, RunRepository},
+    },
 };
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
 };
+
+/// Create the workspace-local state directory and keep its contents out of version control.
+pub(crate) fn work_directory(workspace: &Path) -> std::io::Result<PathBuf> {
+    let directory = workspace.join(".baton/work");
+    fs::create_dir_all(&directory)?;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(directory.join(".gitignore"))
+    {
+        Ok(mut file) => file.write_all(b"*\n")?,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    Ok(directory)
+}
+
+fn open_lock_file(path: &Path) -> Result<fs::File, String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map_err(|e| e.to_string())
+}
 
 pub struct WorkProcessLock {
     _file: fs::File,
@@ -26,18 +56,8 @@ impl WorkProcessLock {
     }
 
     fn acquire_named(workspace: &Path, name: &str, wait: bool) -> Result<Self, String> {
-        let directory = workspace.join(".baton/work");
-        fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-        let mut options = fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options
-            .open(directory.join(name))
-            .map_err(|e| e.to_string())?;
+        let directory = work_directory(workspace).map_err(|e| e.to_string())?;
+        let file = open_lock_file(&directory.join(name))?;
         let result = if wait {
             file.lock().map_err(|e| e.to_string())
         } else {
@@ -48,16 +68,6 @@ impl WorkProcessLock {
                 "Another work command is using this workspace, or its lock cannot be acquired: {e}"
             )
         })?;
-        // Standalone Work does not bootstrap server state, so protect its own local records.
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(directory.join(".gitignore"))
-        {
-            Ok(mut file) => file.write_all(b"*\n").map_err(|e| e.to_string())?,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.to_string()),
-        }
         Ok(Self { _file: file })
     }
 }
@@ -111,26 +121,48 @@ impl FilesystemWorkRepository {
         result
     }
 }
-struct ActionLease {
-    _lock: super::locks::RepositoryLock,
-}
+/// An OS file lock: `execute` and `cancel` run in separate processes.
+struct ActionLease(fs::File);
 impl RunActionLease for ActionLease {}
+impl Drop for ActionLease {
+    fn drop(&mut self) {
+        // A concurrently spawned child may briefly retain the same open file description.
+        let _ = self.0.unlock();
+    }
+}
 impl RunRepository for FilesystemWorkRepository {
-    fn acquire_action_lease(&self, id: &str) -> Result<Box<dyn RunActionLease>, String> {
+    fn acquire_action_lease(&self, id: &str) -> Result<Box<dyn RunActionLease>, LeaseError> {
         self.path(id)?;
-        let lock = super::locks::try_lock(self.directory().join("actions").join(id))
-            .map_err(|()| "Work action is already in progress".to_owned())?;
-        Ok(Box::new(ActionLease { _lock: lock }))
+        let directory = work_directory(&self.0)
+            .map_err(|e| e.to_string())?
+            .join("actions");
+        fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+        let file = open_lock_file(&directory.join(format!("{id}.lock")))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Box::new(ActionLease(file))),
+            Err(fs::TryLockError::WouldBlock) => Err(LeaseError::Busy(
+                "Work action is already in progress".into(),
+            )),
+            Err(fs::TryLockError::Error(error)) => Err(LeaseError::Failed(error.to_string())),
+        }
     }
     fn create(&self, run: &PipelineRun) -> Result<(), String> {
         self.persist(run, true)
     }
     fn save(&self, run: &PipelineRun) -> Result<(), String> {
+        // Cancellation is terminal, even if a caller still holds an older snapshot.
+        if run.status != Status::Cancelled
+            && self
+                .load(&run.id)
+                .is_ok_and(|existing| existing.status == Status::Cancelled)
+        {
+            return Ok(());
+        }
         self.persist(run, false)
     }
-    fn load(&self, id: &str) -> Result<PipelineRun, String> {
-        serde_json::from_slice(&fs::read(self.path(id)?).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())
+    fn load(&self, id: &str) -> Result<PipelineRun, LoadError> {
+        serde_json::from_slice(&fs::read(self.path(id)?)?)
+            .map_err(|e| LoadError::Failed(e.to_string()))
     }
     fn list(&self) -> Result<Vec<PipelineRun>, String> {
         let entries = match fs::read_dir(self.directory()) {
@@ -160,7 +192,10 @@ impl RunRepository for FilesystemWorkRepository {
 #[cfg(test)]
 mod tests {
     use super::{FilesystemWorkRepository, WorkProcessLock};
-    use baton_core::ports::runs::RunRepository;
+    use baton_core::{
+        domain::pipeline::{PipelineRun, Status},
+        ports::runs::RunRepository,
+    };
 
     #[test]
     fn work_action_contention_is_retried_until_available() {
@@ -179,6 +214,40 @@ mod tests {
         )
         .unwrap();
         release.join().unwrap();
+    }
+
+    #[test]
+    fn stale_snapshot_cannot_undo_cancellation() {
+        let workspace = tempfile::tempdir().unwrap();
+        let repository = FilesystemWorkRepository(workspace.path().to_path_buf());
+        let stale: PipelineRun = serde_json::from_value(serde_json::json!({
+            "id":"work-run", "pipelineId":"p", "task":"t", "startedAt":"now",
+            "status":"running", "steps":[]
+        }))
+        .unwrap();
+        repository.create(&stale).unwrap();
+        let mut cancelled = stale.clone();
+        cancelled.status = Status::Cancelled;
+        repository.save(&cancelled).unwrap();
+        repository.save(&stale).unwrap();
+        assert_eq!(
+            repository.load("work-run").unwrap().status,
+            Status::Cancelled
+        );
+    }
+
+    #[test]
+    fn action_lease_is_visible_to_other_processes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let repository = FilesystemWorkRepository(workspace.path().to_path_buf());
+        let path = workspace.path().join(".baton/work/actions/work-run.lock");
+        let lease = repository.acquire_action_lease("work-run").unwrap();
+        // An independent open file description behaves like another process.
+        let other = std::fs::File::open(&path).unwrap();
+        assert!(other.try_lock().is_err());
+        drop(lease);
+        other.try_lock().unwrap();
+        assert!(repository.acquire_action_lease("work-run").is_err());
     }
 
     #[test]

@@ -13,8 +13,26 @@ use baton_core::{
         pipeline::PipelineRun,
         tasks::{Task, TaskInput},
     },
-    features::{pipeline_engine::utc_now, tasks::TaskRunStartError},
+    features::{
+        pipeline_engine::utc_now,
+        tasks::{TaskError, TaskRunStartError},
+    },
 };
+
+impl From<TaskError> for ApiError {
+    fn from(error: TaskError) -> Self {
+        let status = match error {
+            TaskError::NotFound => StatusCode::NOT_FOUND,
+            TaskError::Conflict(_) => StatusCode::CONFLICT,
+            TaskError::Invalid(_) => StatusCode::BAD_REQUEST,
+            TaskError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self {
+            status,
+            message: error.to_string(),
+        }
+    }
+}
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -53,30 +71,13 @@ fn bad(message: impl Into<String>) -> ApiError {
     }
 }
 pub async fn list(State(state): State<AppState>) -> Result<Json<Vec<Task>>, ApiError> {
-    state
-        .mediator
-        .send(ListTasks)
-        .await
-        .map(Json)
-        .map_err(ApiError::internal)
+    Ok(Json(state.mediator.send(ListTasks).await?))
 }
 pub async fn get_one(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Task>, ApiError> {
-    state
-        .mediator
-        .send(GetTask { id })
-        .await
-        .map(Json)
-        .map_err(|message| ApiError {
-            status: if message.contains("No such file") {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            },
-            message,
-        })
+    Ok(Json(state.mediator.send(GetTask { id }).await?))
 }
 pub async fn create(
     State(state): State<AppState>,
@@ -90,8 +91,7 @@ pub async fn create(
             input,
             now: now(),
         })
-        .await
-        .map_err(bad)?;
+        .await?;
     Ok((StatusCode::CREATED, Json(task)))
 }
 pub async fn update(
@@ -106,40 +106,16 @@ pub async fn update(
             input,
             now: now(),
         })
-        .await
-        .map_err(|message| {
-            if message.contains("active run") {
-                ApiError::conflict(message)
-            } else if message.contains("No such file") {
-                ApiError {
-                    status: StatusCode::NOT_FOUND,
-                    message,
-                }
-            } else {
-                bad(message)
-            }
-        })?;
+        .await?;
     Ok(Json(task))
 }
 async fn list_runs(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<PipelineRun>>, ApiError> {
-    state
-        .mediator
-        .send(ListTaskRuns { task_id: id })
-        .await
-        .map_err(|message| {
-            if message.contains("No such file") {
-                ApiError {
-                    status: StatusCode::NOT_FOUND,
-                    message,
-                }
-            } else {
-                ApiError::internal(message)
-            }
-        })
-        .map(Json)
+    Ok(Json(
+        state.mediator.send(ListTaskRuns { task_id: id }).await?,
+    ))
 }
 
 async fn start_run(
@@ -170,10 +146,6 @@ pub async fn delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    state
-        .mediator
-        .send(DeleteTask { id })
-        .await
-        .map_err(ApiError::conflict)?;
+    state.mediator.send(DeleteTask { id }).await?;
     Ok(StatusCode::NO_CONTENT)
 }

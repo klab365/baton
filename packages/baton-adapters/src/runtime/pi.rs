@@ -1,17 +1,87 @@
 use super::ConfiguredRuntime;
+use crate::process::ProcessGroup;
 use baton_core::{
     domain::{
-        pipeline::RunTraceEntry,
+        pipeline::{ModelUsage, RunTraceEntry},
         project::{Agent, Outcome},
+        runtime::RuntimeModel,
     },
-    ports::runtime::{AgentDecision, report_outcome_description},
+    ports::runtime::{
+        AgentDecision, RuntimeObservation, TurnReport, TurnRequest, TurnResult, TurnSession,
+        report_outcome_description,
+    },
 };
 use std::{
-    io::{Read, Write},
-    path::Path,
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     sync::mpsc,
     time::{Duration, Instant},
 };
+
+pub(super) async fn list_models(directory: &Path) -> Result<Vec<RuntimeModel>, String> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new("pi")
+            .current_dir(directory)
+            .arg("--list-models")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "Pi model discovery timed out")?
+    .map_err(|_| "Could not start Pi CLI; check that pi is on the Baton server's PATH")?;
+    if !output.status.success() {
+        return Err(
+            "Pi CLI could not list models; check pi --list-models on the Baton server".into(),
+        );
+    }
+    parse_model_list(std::str::from_utf8(&output.stdout).map_err(|_| "Invalid Pi model list")?)
+}
+
+fn parse_model_list(output: &str) -> Result<Vec<RuntimeModel>, String> {
+    let mut lines = output.lines().filter(|line| !line.trim().is_empty());
+    let Some(header) = lines.next() else {
+        return Ok(Vec::new());
+    };
+    if header.trim() == "No models available" {
+        return Ok(Vec::new());
+    }
+    if !header.split_whitespace().take(2).eq(["provider", "model"]) {
+        return Err(
+            "Unrecognized Pi model list; check pi --list-models on the Baton server".into(),
+        );
+    }
+    lines
+        .map(|line| {
+            let mut fields = line.split_whitespace();
+            match (fields.next(), fields.next()) {
+                (Some(provider), Some(model)) if !provider.contains('/') => Ok(RuntimeModel {
+                    provider: provider.into(),
+                    model: model.into(),
+                }),
+                _ => Err("Invalid Pi model list row".into()),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn parses_pi_model_catalog_with_provider_and_full_model_id() {
+    let models = parse_model_list(
+        "provider  model  context  max-out  thinking  images\nopenrouter  org/model  1M  16K  yes  yes\n",
+    )
+    .unwrap();
+    assert_eq!(
+        models,
+        [RuntimeModel {
+            provider: "openrouter".into(),
+            model: "org/model".into()
+        }]
+    );
+    assert!(parse_model_list("unexpected output").is_err());
+    assert!(parse_model_list("").unwrap().is_empty());
+}
 
 fn spawn_with_retry<T>(
     mut spawn: impl FnMut() -> std::io::Result<T>,
@@ -132,6 +202,36 @@ mod retry_tests {
     }
 
     #[test]
+    fn session_usage_counts_only_the_current_turn_and_hides_unknown_prices() {
+        use super::session_usage;
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(session_usage(root.path(), 0), None);
+        let mut file = std::fs::File::create(root.path().join("t_id.jsonl")).unwrap();
+        let mut call = |input: u64, cached: u64, cost: f64| {
+            let usage = serde_json::json!({"input":input,"output":5,"cacheRead":cached,"cacheWrite":0,"cost":{"total":cost}});
+            let entry =
+                serde_json::json!({"type":"message","message":{"role":"assistant","usage":usage}});
+            writeln!(file, "{entry}").unwrap();
+            file.metadata().unwrap().len()
+        };
+        let previous_turn = call(1000, 0, 1.0);
+        call(100, 0, 0.0005057000000000001);
+        let priced = call(20, 80, 0.00006884);
+        let usage = session_usage(root.path(), previous_turn).unwrap();
+        assert_eq!(usage.input_tokens, Some(200));
+        assert_eq!(usage.output_tokens, Some(10));
+        assert_eq!(usage.cache_read_tokens, Some(80));
+        assert_eq!(usage.estimated_cost.as_deref(), Some("0.00057454"));
+        assert_eq!(usage.coverage.as_deref(), Some("complete"));
+        call(10, 0, 0.0);
+        let usage = session_usage(root.path(), priced).unwrap();
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.estimated_cost, None);
+        assert_eq!(usage.coverage.as_deref(), Some("partial"));
+    }
+
+    #[test]
     fn cancellation_interrupts_retry_backoff() {
         use std::cell::Cell;
         let cancelled = Cell::new(false);
@@ -168,16 +268,6 @@ fn read_capped(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
     (output, truncated)
 }
 
-// shortcut: kills the initial process group only; use an OS job object/subreaper if Pi tools may detach descendants.
-fn kill_process_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    #[cfg(not(unix))]
-    let _ = child.kill();
-}
-
 struct CollectedPiIo {
     stdout: Vec<u8>,
     stdout_truncated: bool,
@@ -187,7 +277,7 @@ struct CollectedPiIo {
 }
 
 fn collect_pi_io(
-    child: &mut std::process::Child,
+    child: &mut ProcessGroup,
     stdout: mpsc::Receiver<(Vec<u8>, bool)>,
     stderr: mpsc::Receiver<(Vec<u8>, bool)>,
     prompt: mpsc::Receiver<std::io::Result<()>>,
@@ -197,11 +287,11 @@ fn collect_pi_io(
     let (mut stdout_result, mut stderr_result, mut prompt_result) = (None, None, None);
     while stdout_result.is_none() || stderr_result.is_none() || prompt_result.is_none() {
         if cancelled() {
-            kill_process_tree(child);
+            child.kill_tree();
             return Err("Agent execution cancelled".into());
         }
         if Instant::now() >= deadline {
-            kill_process_tree(child);
+            child.kill_tree();
             return Err("Pi CLI descendants kept its output pipes open".into());
         }
         if stdout_result.is_none() {
@@ -229,7 +319,7 @@ fn collect_pi_io(
     })
 }
 
-fn session_file(directory: &Path, worktree: &Path) -> Result<Option<std::path::PathBuf>, String> {
+fn session_path(directory: &Path) -> Result<Option<PathBuf>, String> {
     let mut files = Vec::new();
     for entry in
         std::fs::read_dir(directory).map_err(|e| format!("Read Pi session directory: {e}"))?
@@ -242,7 +332,11 @@ fn session_file(directory: &Path, worktree: &Path) -> Result<Option<std::path::P
     if files.len() > 1 {
         return Err("Multiple Pi sessions found; manual recovery required".into());
     }
-    let Some(path) = files.pop() else {
+    Ok(files.pop())
+}
+
+fn session_file(directory: &Path, worktree: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(path) = session_path(directory)? else {
         return Ok(None);
     };
     let file = std::fs::File::open(&path).map_err(|e| format!("Open Pi session: {e}"))?;
@@ -363,15 +457,7 @@ fn provider_failure(
     }
 }
 
-pub(super) fn execute(
-    runtime: &mut ConfiguredRuntime,
-    directory: &Path,
-    agent: &Agent,
-    input: &str,
-    allowed_outcomes: &[Outcome],
-    cancelled: &dyn Fn() -> bool,
-    observer: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
-) -> Result<String, String> {
+fn session_directory(runtime: &ConfiguredRuntime, agent: &Agent) -> Result<PathBuf, String> {
     if agent.id.is_empty()
         || !agent
             .id
@@ -380,12 +466,118 @@ pub(super) fn execute(
     {
         return Err("Agent ID contains invalid path characters".into());
     }
-    let session = runtime
+    Ok(runtime
         .auth_root
         .join("runtime-sessions")
         .join(&runtime.run_id)
         .join(format!("agent-{}", agent.id))
-        .join("pi");
+        .join("pi"))
+}
+
+/// Usage Pi appended to its session after `offset`. Best effort: it never fails a turn.
+fn session_usage(directory: &Path, offset: u64) -> Option<ModelUsage> {
+    let mut file = std::fs::File::open(session_path(directory).ok()??).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let (data, truncated) = read_capped(file, 16 * 1024 * 1024);
+    let (mut calls, mut tokens, mut cost, mut priced) = (0u64, [0u64; 4], 0.0, !truncated);
+    for line in data.split(|byte| *byte == b'\n') {
+        let Ok(entry) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        // Assistant messages carry usage; Pi records other calls as entry-level usage.
+        let Some(usage) = entry
+            .pointer("/message/usage")
+            .or_else(|| entry.get("usage"))
+            .filter(|usage| usage.is_object())
+        else {
+            continue;
+        };
+        calls += 1;
+        let mut used = 0;
+        for (total, key) in tokens
+            .iter_mut()
+            .zip(["input", "output", "cacheRead", "cacheWrite"])
+        {
+            let count = usage.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+            *total = total.saturating_add(count);
+            used += count;
+        }
+        let price = usage.pointer("/cost/total").and_then(|v| v.as_f64());
+        cost += price.unwrap_or(0.0);
+        // Pi reports zero for models without known prices; do not present that as free.
+        priced &= used == 0 || price.is_some_and(|price| price > 0.0);
+    }
+    if calls == 0 {
+        return None;
+    }
+    let [input, output, cache_read, cache_write] = tokens;
+    let priced = priced && cost > 0.0;
+    Some(ModelUsage {
+        // Pi counts cached input separately; Baton's input total includes it.
+        input_tokens: Some(input.saturating_add(cache_read).saturating_add(cache_write)),
+        output_tokens: Some(output),
+        cache_read_tokens: Some(cache_read),
+        cache_write_tokens: Some(cache_write),
+        estimated_cost: priced.then(|| {
+            let cost = format!("{cost:.10}");
+            cost.trim_end_matches('0').trim_end_matches('.').to_owned()
+        }),
+        price_source: priced.then(|| "Pi".into()),
+        price_checked_at: None,
+        currency: priced.then(|| "USD".into()),
+        price_unit: priced.then(|| "perMillionTokens".into()),
+        coverage: Some(if priced { "complete" } else { "partial" }.into()),
+        price_snapshot: None,
+        input_price: None,
+        output_price: None,
+        cache_read_price: None,
+        cache_write_price: None,
+    })
+}
+
+pub(super) fn execute(
+    runtime: &ConfiguredRuntime,
+    request: TurnRequest<'_>,
+    cancelled: &dyn Fn() -> bool,
+    observer: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+) -> Result<TurnResult, String> {
+    let session = session_directory(runtime, request.agent)?;
+    let offset = session_path(&session)
+        .ok()
+        .flatten()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map_or(0, |metadata| metadata.len());
+    let result = execute_turn(runtime, &session, request, cancelled, &mut |entry| {
+        observer(RuntimeObservation::Trace(entry))
+    });
+    let usage = session_usage(&session, offset);
+    match result {
+        Ok(turn) => Ok(TurnResult { usage, ..turn }),
+        Err(error) => {
+            if let Some(mut usage) = usage {
+                // A failed turn may include a call Pi never recorded. Keep the turn's own error.
+                usage.coverage = Some("partial".into());
+                let _ = observer(RuntimeObservation::Usage(Box::new(usage)));
+            }
+            Err(error)
+        }
+    }
+}
+
+fn execute_turn(
+    runtime: &ConfiguredRuntime,
+    session: &Path,
+    request: TurnRequest<'_>,
+    cancelled: &dyn Fn() -> bool,
+    observer: &mut dyn FnMut(RunTraceEntry) -> Result<(), String>,
+) -> Result<TurnResult, String> {
+    let TurnRequest {
+        worktree: directory,
+        agent,
+        prompt: input,
+        allowed_outcomes,
+        session: session_mode,
+    } = request;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -394,12 +586,12 @@ pub(super) fn execute(
         builder.mode(0o700);
     }
     builder
-        .create(&session)
+        .create(session)
         .map_err(|e| format!("Create Pi session directory: {e}"))?;
     let prompt = input.to_owned();
     {
-        let existing = session_file(&session, directory)?;
-        if runtime.history_required && existing.is_none() {
+        let existing = session_file(session, directory)?;
+        if session_mode == TurnSession::ResumeRequired && existing.is_none() {
             return Err("Pi agent session is missing; manual recovery required".into());
         }
         let marker = session.join("baton-inflight");
@@ -431,7 +623,7 @@ pub(super) fn execute(
                 PiExecution {
                     cancelled,
                     observer,
-                    session: &session,
+                    session,
                     existing: resume.as_deref(),
                 },
             ) {
@@ -440,7 +632,7 @@ pub(super) fn execute(
                     if !error.starts_with("Pi CLI failed with status ") {
                         return Err(error);
                     }
-                    match provider_failure(&session, directory, previous_len) {
+                    match provider_failure(session, directory, previous_len) {
                         Some(ProviderFailure::Authentication) => return Err("Pi provider authentication failed; check credentials".into()),
                         Some(ProviderFailure::Policy) => return Err("Pi provider rejected the prompt under its content policy; revise the request or provider configuration".into()),
                         Some(ProviderFailure::Transient) => {
@@ -448,7 +640,7 @@ pub(super) fn execute(
                             let safe = allowed_outcomes.is_empty() && agent.allowed_tools.as_ref().is_some_and(Vec::is_empty);
                             if !safe { return Err("Pi provider is temporarily unavailable; reconcile side effects before retrying".into()); }
                             if retries == 2 { return Err("Pi provider is temporarily unavailable after 2 retries".into()); }
-                            resume = session_file(&session, directory)?;
+                            resume = session_file(session, directory)?;
                             if resume.is_none() { return Err("Pi agent session is missing; manual recovery required".into()); }
                             retries += 1;
                             observer(RunTraceEntry {
@@ -467,7 +659,7 @@ pub(super) fn execute(
                 }
             }
         };
-        if session_file(&session, directory)?.is_none() {
+        if session_file(session, directory)?.is_none() {
             return Err("Pi did not persist its session; manual recovery required".into());
         }
         std::fs::remove_file(marker).map_err(|e| format!("Clear Pi execution marker: {e}"))?;
@@ -483,13 +675,13 @@ struct PiExecution<'a> {
 }
 
 fn execute_once(
-    runtime: &mut ConfiguredRuntime,
+    runtime: &ConfiguredRuntime,
     directory: &Path,
     agent: &Agent,
     input: &str,
     allowed_outcomes: &[Outcome],
     context: PiExecution<'_>,
-) -> Result<String, String> {
+) -> Result<TurnResult, String> {
     let PiExecution {
         cancelled,
         observer,
@@ -520,11 +712,6 @@ fn execute_once(
         return Err("Agent execution cancelled".into());
     }
     let mut command = std::process::Command::new(&runtime.pi_command);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
     let mut system_prompt = agent.instructions.clone();
     let extension_dir =
         tempfile::tempdir().map_err(|error| format!("Could not prepare Pi extension: {error}"))?;
@@ -555,6 +742,15 @@ fn execute_once(
     command.env(
         "BATON_PI_ALLOWED_OUTCOMES",
         serde_json::to_string(&tool_outcomes).map_err(|error| error.to_string())?,
+    );
+    // With configured outcomes the report is the result; skip Pi's closing model call.
+    command.env(
+        "BATON_PI_TERMINATE_ON_REPORT",
+        if allowed_outcomes.is_empty() {
+            "0"
+        } else {
+            "1"
+        },
     );
     if !runtime.structured_history.is_empty() {
         system_prompt.push_str("\n\nUse get_structured_handoff(attempt) to retrieve the complete persisted report when a bounded-context notice says details were omitted.");
@@ -611,15 +807,14 @@ fn execute_once(
                     kind: "runtimeSetup".into(),
                     content: serde_json::json!({"agentId": agent.id, "runtime": "pi", "model": agent.model.as_ref().map(|model| format!("{}/{}", model.provider, model.model)), "allowedOutcomes": allowed_outcomes}).to_string(),
                 };
-    observer(setup_trace.clone())?;
-    runtime.trace.push(setup_trace);
+    observer(setup_trace)?;
     command
         .arg("--")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = spawn_with_retry(
-        || command.spawn(),
+        || ProcessGroup::spawn(&mut command),
         cancelled,
         |retry| {
             observer(RunTraceEntry {
@@ -649,7 +844,7 @@ fn execute_once(
     });
     let status = loop {
         if cancelled() {
-            kill_process_tree(&mut child);
+            child.kill_tree();
             let _ = child.wait();
             return Err("Agent execution cancelled".into());
         }
@@ -657,7 +852,7 @@ fn execute_once(
             .try_wait()
             .map_err(|error| format!("Could not wait for Pi CLI: {error}"))?
         {
-            kill_process_tree(&mut child);
+            child.kill_tree();
             break status;
         }
         thread::sleep(Duration::from_millis(25));
@@ -700,7 +895,7 @@ fn execute_once(
     let output = String::from_utf8(collected.stdout)
         .map_err(|_| "Pi returned non-UTF-8 output".to_owned())?;
     let path = extension_dir.path().join("outcome.json");
-    match std::fs::File::open(path) {
+    let report = match std::fs::File::open(path) {
         Ok(file) => {
             let (data, truncated) = read_capped(file, 16 * 1024 * 1024);
             if truncated {
@@ -708,16 +903,20 @@ fn execute_once(
             }
             match serde_json::from_slice::<serde_json::Value>(&data) {
                 Ok(report) => match AgentDecision::from_report(report, allowed_outcomes) {
-                    Ok(decision) => runtime.decision = Some(decision),
-                    Err(error) => runtime.report_error = Some(error),
+                    Ok(decision) => TurnReport::Reported(decision),
+                    Err(error) => TurnReport::Invalid(error),
                 },
                 Err(error) => {
-                    runtime.report_error = Some(format!("Invalid report_outcome payload: {error}"));
+                    TurnReport::Invalid(format!("Invalid report_outcome payload: {error}"))
                 }
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => TurnReport::Missing,
         Err(error) => return Err(format!("Read Pi outcome: {error}")),
-    }
-    Ok(output)
+    };
+    Ok(TurnResult {
+        output,
+        report,
+        usage: None,
+    })
 }

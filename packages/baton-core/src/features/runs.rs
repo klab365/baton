@@ -7,10 +7,73 @@ use crate::{
         human_actions::prepare_human_resume,
         pipeline_engine::{elapsed_ms, execute_graph, publish, start_pipeline, utc_now},
     },
-    ports::{runs::RunRepository, runtime::AgentRuntimeFactory, tasks::TaskRepository},
+    ports::{
+        LeaseError, LoadError, runs::RunRepository, runtime::AgentRuntimeFactory,
+        tasks::TaskRepository,
+    },
 };
 use medi_rs::{MediCommand, medi_handler, medi_module};
 use std::sync::Arc;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunError {
+    NotFound,
+    Conflict(String),
+    Invalid(String),
+    Storage(String),
+}
+impl std::fmt::Display for RunError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => formatter.write_str("Run not found"),
+            Self::Conflict(message) | Self::Invalid(message) | Self::Storage(message) => {
+                formatter.write_str(message)
+            }
+        }
+    }
+}
+impl std::error::Error for RunError {}
+impl From<LoadError> for RunError {
+    fn from(error: LoadError) -> Self {
+        match error {
+            LoadError::NotFound => Self::NotFound,
+            LoadError::Failed(message) => Self::Storage(message),
+        }
+    }
+}
+impl From<LeaseError> for RunError {
+    fn from(error: LeaseError) -> Self {
+        match error {
+            LeaseError::Busy(message) => Self::Conflict(message),
+            LeaseError::Failed(message) => Self::Storage(message),
+        }
+    }
+}
+/// Untyped failures come from validating an action against the run's saved graph.
+impl From<String> for RunError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+impl From<&str> for RunError {
+    fn from(message: &str) -> Self {
+        Self::Invalid(message.into())
+    }
+}
+impl From<RunError> for String {
+    fn from(error: RunError) -> Self {
+        error.to_string()
+    }
+}
+
+/// Run blocking repository or pipeline work off the async workers.
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| error.to_string())
+}
 
 #[derive(Clone)]
 pub struct RunFeatureResources {
@@ -39,19 +102,19 @@ pub struct ListTaskRuns {
 }
 
 #[derive(MediCommand)]
-#[medi_command(return_type = PipelineRun, error_type = String)]
+#[medi_command(return_type = PipelineRun, error_type = RunError)]
 pub struct GetRun {
     pub id: String,
 }
 
 #[derive(MediCommand)]
-#[medi_command(return_type = PipelineRun, error_type = String)]
+#[medi_command(return_type = PipelineRun, error_type = RunError)]
 pub struct CancelRun {
     pub id: String,
 }
 
 #[derive(MediCommand)]
-#[medi_command(return_type = PipelineRun, error_type = String)]
+#[medi_command(return_type = PipelineRun, error_type = RunError)]
 pub struct RespondToRun {
     pub id: String,
     pub outcome: Outcome,
@@ -66,14 +129,17 @@ async fn start_managed_run_handler(
     let mut runtime = resources
         .runtime_factory
         .create(&command.config, &command.pipeline_id)?;
-    start_pipeline(
-        &command.config,
-        &command.pipeline_id,
-        &command.task,
-        &command.run_id,
-        runtime.as_mut(),
-        resources.runs.as_ref(),
-    )
+    blocking(move || {
+        start_pipeline(
+            &command.config,
+            &command.pipeline_id,
+            &command.task,
+            &command.run_id,
+            runtime.as_mut(),
+            resources.runs.as_ref(),
+        )
+    })
+    .await?
 }
 
 #[medi_handler]
@@ -81,7 +147,7 @@ async fn list_runs_handler(
     resources: RunFeatureResources,
     _command: ListRuns,
 ) -> Result<Vec<PipelineRun>, String> {
-    resources.runs.list()
+    blocking(move || resources.runs.list()).await?
 }
 
 #[medi_handler]
@@ -89,9 +155,8 @@ async fn list_task_runs_handler(
     resources: RunFeatureResources,
     command: ListTaskRuns,
 ) -> Result<Vec<PipelineRun>, String> {
-    Ok(resources
-        .runs
-        .list()?
+    Ok(blocking(move || resources.runs.list())
+        .await??
         .into_iter()
         .filter(|run| run.task_id.as_deref() == Some(&command.task_id))
         .collect())
@@ -101,20 +166,20 @@ async fn list_task_runs_handler(
 async fn get_run_handler(
     resources: RunFeatureResources,
     command: GetRun,
-) -> Result<PipelineRun, String> {
-    resources.runs.load(&command.id)
+) -> Result<PipelineRun, RunError> {
+    Ok(blocking(move || resources.runs.load(&command.id)).await??)
 }
 
 #[medi_handler]
 async fn cancel_run_handler(
     resources: RunFeatureResources,
     command: CancelRun,
-) -> Result<PipelineRun, String> {
-    cancel_run(resources.runs.as_ref(), &command.id)
+) -> Result<PipelineRun, RunError> {
+    blocking(move || cancel_run(resources.runs.as_ref(), &command.id)).await?
 }
 
 /// Shared cancellation policy for managed runs and externally executed work.
-pub fn cancel_run(repository: &dyn RunRepository, id: &str) -> Result<PipelineRun, String> {
+pub fn cancel_run(repository: &dyn RunRepository, id: &str) -> Result<PipelineRun, RunError> {
     let never_cancelled = || false;
     let _lease = crate::features::pipeline_engine::acquire_action_lease_retry(
         repository,
@@ -123,7 +188,9 @@ pub fn cancel_run(repository: &dyn RunRepository, id: &str) -> Result<PipelineRu
     )?;
     let mut run = repository.load(id)?;
     if !matches!(run.status, Status::Running | Status::WaitingHuman) {
-        return Err("Only running or waiting runs can be cancelled".into());
+        return Err(RunError::Conflict(
+            "Only running or waiting runs can be cancelled".into(),
+        ));
     }
     run.status = Status::Cancelled;
     run.pending_actions.clear();
@@ -147,8 +214,8 @@ pub fn cancel_run(repository: &dyn RunRepository, id: &str) -> Result<PipelineRu
         message: Some("Cancellation requested".into()),
     };
     run.events.push(event.clone());
-    repository.save(&run)?;
-    repository.publish(&event)?;
+    repository.save(&run).map_err(RunError::Storage)?;
+    repository.publish(&event).map_err(RunError::Storage)?;
     Ok(run)
 }
 
@@ -228,14 +295,15 @@ pub fn resume_interrupted_run(
 async fn respond_to_run_handler(
     resources: RunFeatureResources,
     command: RespondToRun,
-) -> Result<PipelineRun, String> {
+) -> Result<PipelineRun, RunError> {
     let lease = resources.runs.acquire_action_lease(&command.id)?;
     let run = resources.runs.load(&command.id)?;
     let task_lease = run
         .task_id
         .as_deref()
         .map(|id| resources.tasks.acquire_operation_lease(id))
-        .transpose()?;
+        .transpose()
+        .map_err(RunError::Conflict)?;
     let config = run
         .config_snapshot
         .clone()
@@ -245,7 +313,7 @@ async fn respond_to_run_handler(
         .create(&config, &run.pipeline_id)?;
     let runs = resources.runs;
     let tasks = resources.tasks;
-    tokio::task::spawn_blocking(move || {
+    blocking(move || {
         let _task_lease = task_lease;
         let (config, run) = prepare_human_resume(
             &command.id,
@@ -265,8 +333,7 @@ async fn respond_to_run_handler(
         }
         Ok(run)
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await?
 }
 
 medi_module! {

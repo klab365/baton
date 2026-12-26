@@ -1,8 +1,9 @@
 //! Process gates for external workers. Commands originate in explicit run configuration.
+use crate::{process::ProcessGroup, repositories::filesystem_work::work_directory};
 use baton_core::{domain::work::CheckResult, ports::work::WorkCheckRunner};
 use std::{
-    fs::{OpenOptions, create_dir_all},
-    io::{Read, Write},
+    fs::OpenOptions,
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
     process::{Command, Stdio},
     sync::{Arc, Mutex},
@@ -10,6 +11,23 @@ use std::{
 };
 
 const OUTPUT_LIMIT: usize = 16384;
+const FAILURE_TAIL: u64 = 4096;
+
+/// The end of a log, starting at a line boundary when there is one.
+fn log_tail(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(FAILURE_TAIL);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(FAILURE_TAIL).read_to_end(&mut bytes)?;
+    let skip = match bytes.iter().position(|byte| *byte == b'\n') {
+        Some(newline) if start > 0 && newline + 1 < bytes.len() => newline + 1,
+        _ => 0,
+    };
+    Ok(String::from_utf8_lossy(&bytes[skip..])
+        .trim_end()
+        .to_owned())
+}
 
 fn capture(
     mut input: impl Read,
@@ -77,14 +95,9 @@ fn run_shell_inner(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        process.process_group(0);
-    }
-    let mut child = process.spawn().map_err(|e| e.to_string())?;
-    let log_dir = workspace.join(".baton/work");
-    create_dir_all(&log_dir).map_err(|error| format!("Create shell log directory: {error}"))?;
+    let log_dir = work_directory(workspace)
+        .map_err(|error| format!("Create shell log directory: {error}"))?;
+    let mut child = ProcessGroup::spawn(&mut process).map_err(|e| e.to_string())?;
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -110,11 +123,7 @@ fn run_shell_inner(
                 std::thread::sleep(Duration::from_millis(20))
             }
             result => {
-                #[cfg(unix)]
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let _ = child.kill();
+                child.kill_tree();
                 let status = child.wait().map_err(|e| e.to_string())?;
                 if let Err(error) = result {
                     return Err(error.to_string());
@@ -124,10 +133,7 @@ fn run_shell_inner(
         }
     };
     // Descendants must not keep the output pipes open after the check exits.
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
+    child.kill_tree();
     let (mut bytes, stdout_truncated) = stdout
         .join()
         .map_err(|_| "Check stdout reader panicked")?
@@ -154,6 +160,16 @@ fn run_shell_inner(
         ));
     }
     drop(log);
+    if file_handoff && (timed_out || !status.success()) {
+        // A shortcut for whoever fixes the failure. The full log remains authoritative.
+        let tail = log_tail(&log_path).map_err(|error| format!("Read shell log: {error}"))?;
+        if !tail.is_empty() {
+            output.push_str(&format!(
+                "\n\nLast {} KB of output (may not contain the root cause; check the full log if unclear):\n{tail}",
+                FAILURE_TAIL / 1024
+            ));
+        }
+    }
     Ok(CheckResult {
         command: command.into(),
         exit_code: if timed_out { None } else { status.code() },
@@ -180,11 +196,40 @@ mod tests {
         let path = result
             .output
             .strip_prefix("Full shell output saved to: ")
+            .unwrap()
+            .lines()
+            .next()
             .unwrap();
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
             "[stdout] verify output\n"
         );
+        // Logs may contain secrets and must never be staged by a commit agent.
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join(".baton/work/.gitignore")).unwrap(),
+            "*\n"
+        );
+    }
+
+    #[test]
+    fn pipeline_shell_includes_a_bounded_log_tail_only_on_failure() {
+        let workspace = tempfile::tempdir().unwrap();
+        let noise = "i=0; while [ $i -lt 2000 ]; do echo \"line $i\"; i=$((i+1)); done";
+        let run = |command: String, timeout| {
+            run_pipeline_shell(workspace.path(), &command, timeout, &|| false)
+                .unwrap()
+                .output
+        };
+        let success = run(format!("{noise}; echo fine"), 10);
+        assert_eq!(success.lines().count(), 1);
+        let failure = run(format!("{noise}; echo 'root cause é'; exit 1"), 10);
+        let (header, tail) = failure.split_once("if unclear):\n").unwrap();
+        assert!(header.contains("Full shell output saved to: "));
+        assert!(tail.ends_with("root cause é"));
+        assert!(tail.len() <= FAILURE_TAIL as usize && !failure.contains("line 100\n"));
+        let timeout = run("echo waiting; sleep 30".into(), 1);
+        assert!(timeout.contains("timed out after 1 seconds") && timeout.ends_with("waiting"));
+        assert_eq!(run("exit 1".into(), 10).lines().count(), 1);
     }
 
     #[test]

@@ -1,6 +1,9 @@
 use baton_core::{
     domain::tasks::Task,
-    ports::tasks::{TaskOperationLease, TaskRepository},
+    ports::{
+        LoadError,
+        tasks::{TaskOperationLease, TaskRepository},
+    },
 };
 use std::{fs, path::PathBuf};
 
@@ -26,9 +29,9 @@ impl TaskRepository for FilesystemTaskRepository {
         Ok(Box::new(FileTaskOperationLease { _lock: lock }))
     }
 
-    fn load(&self, id: &str) -> Result<Task, String> {
-        serde_json::from_slice(&fs::read(self.path(id)?).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())
+    fn load(&self, id: &str) -> Result<Task, LoadError> {
+        serde_json::from_slice(&fs::read(self.path(id)?)?)
+            .map_err(|e| LoadError::Failed(e.to_string()))
     }
     fn list(&self) -> Result<Vec<Task>, String> {
         let directory = self.0.join(".baton/tasks");

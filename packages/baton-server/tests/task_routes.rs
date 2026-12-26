@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use axum::{
     body::{Body, to_bytes},
@@ -6,10 +6,7 @@ use axum::{
 };
 use baton_core::ports::{runs::RunRepository, tasks::TaskRepository};
 use baton_server::{AppState, router};
-use std::sync::OnceLock;
 use tower::ServiceExt;
-
-static PROVIDER_STORE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn fixture() -> std::path::PathBuf {
     let directory = std::env::temp_dir().join(format!(
@@ -69,21 +66,8 @@ fn input(title: &str) -> Body {
 }
 
 #[tokio::test]
-async fn tasks_do_not_depend_on_obsolete_local_provider_settings() {
-    let _guard = PROVIDER_STORE_LOCK
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
+async fn created_tasks_do_not_expose_a_config_snapshot() {
     let directory = fixture();
-    let provider_dir = directory.join("private-providers");
-    std::fs::create_dir_all(&provider_dir).unwrap();
-    std::fs::write(
-        provider_dir.join("settings.json"),
-        r#"[{"id":"other","name":"Other","kind":"openai","defaultModel":"other","baseUrl":null,"models":["other"],"status":"available"}]"#,
-    ).unwrap();
-    unsafe {
-        std::env::set_var("BATON_PROVIDER_DIR", &provider_dir);
-    }
     let app = router(AppState::new(directory.clone()));
     let response = app
         .oneshot(
@@ -96,18 +80,11 @@ async fn tasks_do_not_depend_on_obsolete_local_provider_settings() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
     assert!(json(response).await.get("configSnapshot").is_none());
-    unsafe {
-        std::env::remove_var("BATON_PROVIDER_DIR");
-    }
     std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
 async fn successful_task_reinspection_reuses_worktree_and_prior_handoff() {
-    let _guard = PROVIDER_STORE_LOCK
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
     let directory = fixture();
     configure_fake(&directory);
     // PENDING is literal task context, not an automated CI step. The follow-up
@@ -198,10 +175,6 @@ async fn successful_task_reinspection_reuses_worktree_and_prior_handoff() {
 
 #[tokio::test]
 async fn task_completes_after_human_approval_and_repairs_stale_status() {
-    let _guard = PROVIDER_STORE_LOCK
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
     let directory = fixture();
     configure_fake(&directory);
     let mut config = common::read_config(&directory);
@@ -362,17 +335,8 @@ async fn task_completes_after_human_approval_and_repairs_stale_status() {
 
 #[tokio::test]
 async fn task_routes_return_http_contracts() {
-    let _guard = PROVIDER_STORE_LOCK
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
     let directory = fixture();
     configure_fake(&directory);
-    let provider_dir = directory.join("private-providers");
-    std::fs::create_dir_all(&provider_dir).unwrap();
-    unsafe {
-        std::env::set_var("BATON_PROVIDER_DIR", &provider_dir);
-    }
     let app = router(AppState::new(directory.clone()));
     let response = app
         .clone()
@@ -572,8 +536,5 @@ async fn task_routes_return_http_contracts() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    unsafe {
-        std::env::remove_var("BATON_PROVIDER_DIR");
-    }
     std::fs::remove_dir_all(directory).unwrap();
 }

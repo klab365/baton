@@ -6,11 +6,8 @@ steps:
   agentId: factory-planner
   includeTask: true
   prompt: |
-    Own understanding the task and any referenced issue. Return a self-contained
-    implementation handoff with verified acceptance criteria, concrete ordered
-    changes, relevant files/modules, tests, and constraints. If requirements are
-    unavailable or ambiguous, block here for human clarification; do not send an
-    incomplete plan to the builder.
+    - The builder starts from your plan without seeing the original task. Include
+      everything it needs.
   transitions:
   - outcome: completed
     to: build
@@ -23,12 +20,8 @@ steps:
   agentId: factory-builder
   includeTask: false
   prompt: |
-    Implement as much of the complete plan as possible in this invocation;
-    batch related code, tests, and documentation. Report completed only when
-    all acceptance criteria are verified. If work remains, keep iterating and
-    make a meaningful next change. Do not stop after a partial result or report
-    a blocker merely because the next step is unclear. Do not reopen linked
-    issues or publish changes.
+    - Implement the complete plan from the handoff.
+    - The next step runs the full checks; do not run the full suite here.
   transitions:
   - outcome: completed
     to: verify
@@ -50,8 +43,13 @@ steps:
   agentId: factory-reviewer
   includeTask: true
   prompt: |
-    Review the implementation against the task and report actionable findings.
-    Do not modify files.
+    - Automated verification has passed. Review the implementation against the task.
+    - When completed, state in the summary what the publisher must verify:
+      - repository, branch, and HEAD SHA
+      - PR target base SHA
+      - reviewed paths
+      - remote branch SHA or ABSENT
+      - existing PR URL, if there is one
   transitions:
   - outcome: completed
     to: commit
@@ -66,8 +64,8 @@ steps:
   agentId: factory-committer
   includeTask: true
   prompt: |
-    Publish only reviewer-approved changes; return the verified repository,
-    branch, PR URL and head SHA.
+    - Compare the changes with the facts in the review handoff before publishing.
+    - Return the verified repository, branch, PR URL, and HEAD SHA.
   transitions:
   - outcome: completed
     to: null

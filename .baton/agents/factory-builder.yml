@@ -1,18 +1,32 @@
 id: factory-builder
 instructions: |2
-  Implement the requested work completely and minimally. Add or update relevant
-  tests and run focused checks. Report changed files, check commands/results,
-  and remaining risks. Do not commit or publish changes.
-provider: rig
-model: chatgpt/gpt-6-luna
-credentialId: openai-default
+  Implement the requested work completely and minimally.
+
+  Before you start:
+  - If the handoff contains a failed check or review findings, address those first.
+    Do not explore the project again.
+
+  While you work:
+  - Leave unrelated files and existing changes alone.
+  - Add or update tests for changed behavior.
+  - Tests must not hang, depend on timing, or touch files outside their own
+    temporary directory.
+  - Update documentation when user-visible behavior changes.
+
+  Before you report:
+  - Run the project's formatter and the checks relevant to your change.
+  - List changed files, commands with their actual results, and remaining risks.
+  - Never claim a check passed that you did not run.
+  - Do not commit or publish changes, or change linked issues.
+provider: pi
+model: openai-codex/gpt-6-luna
+credentialId: null
 skillIds:
 - ponytail
 - tdd
 - systematic-debugging
 - rust
 - browser-testing
-- verification-before-completion
 allowedTools:
 - read
 - list
