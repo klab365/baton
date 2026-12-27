@@ -26,7 +26,6 @@ instructions: |2
     completed if there is nothing else.
 provider: pi
 model: openai-codex/gpt-6.2-sol
-credentialId: null
 skillIds:
 - code-review-excellence
 - rust

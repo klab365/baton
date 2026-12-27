@@ -4,9 +4,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeKind {
-    #[default]
-    Rig,
     Fake,
+    #[default]
     Pi,
 }
 

@@ -594,7 +594,7 @@ fn sequential_agent_steps_require_structured_handoffs_without_changing_text_flow
     ]))
     .unwrap();
     let report = serde_json::json!({"version":1,"summary":"Keep tracking","findings":[{"id":"F-SEQ","status":"open","description":"Check generated output"}]});
-    let output = serde_json::json!({"outcome":"completed","output":"legacy free text remains authoritative","structured_handoff":report}).to_string();
+    let output = serde_json::json!({"outcome":"completed","output":"free text remains authoritative","structured_handoff":report}).to_string();
     let mut runtime = Script::new(&[&output, "finished"]);
     let run = start_pipeline(
         &graph,
@@ -608,7 +608,7 @@ fn sequential_agent_steps_require_structured_handoffs_without_changing_text_flow
     assert_eq!(run.status, Status::Succeeded);
     assert_eq!(
         run.steps[0].output.as_deref(),
-        Some("legacy free text remains authoritative")
+        Some("free text remains authoritative")
     );
     assert_eq!(
         run.steps[0].structured_handoff.as_ref().unwrap().findings[0].id,
@@ -830,20 +830,6 @@ fn repeated_open_finding_pauses_server_run_with_persisted_reason() {
             .review_pause
             .is_some()
     );
-    let mut legacy = paused;
-    legacy.id = "legacy-loop-pause".into();
-    legacy.review_pause = None;
-    fixture.repo().save(&legacy).unwrap();
-    let mut continuation = Script::new(&[r#"{"outcome":"completed","output":"Done"}"#]);
-    let resumed = resume_human(
-        "legacy-loop-pause",
-        Outcome::Responded,
-        "Continue old run",
-        &mut continuation,
-        &fixture.repo(),
-    )
-    .unwrap();
-    assert_eq!(resumed.status, Status::Succeeded);
 }
 
 #[test]
@@ -1834,7 +1820,7 @@ fn routed_agent_rework_continues_with_handoff_before_completion() {
 }
 
 #[test]
-fn unconfigured_progress_fails_after_bounded_report_retries() {
+fn unconfigured_outcome_fails_after_bounded_report_retries() {
     let fixture = Fixture::new();
     let mut config = config();
     let mut step = config.pipelines[0].steps[2].clone();
@@ -1843,25 +1829,19 @@ fn unconfigured_progress_fails_after_bounded_report_retries() {
         to: None,
     }];
     config.pipelines[0].steps = vec![step];
-    let progress = r#"{"outcome":"progress","output":"next"}"#;
-    let mut runtime = Script::new(&[progress, progress, progress]);
+    let unconfigured = r#"{"outcome":"approved","output":"next"}"#;
+    let mut runtime = Script::new(&[unconfigured; 3]);
     let run = start_pipeline(
         &config,
         "draft",
         "task",
-        "progress-limit",
+        "unconfigured-outcome",
         &mut runtime,
         &fixture.repo(),
     )
     .unwrap();
     assert_eq!(run.status, Status::Failed);
     assert_eq!(runtime.directories.len(), 3);
-    assert!(
-        runtime
-            .allowed
-            .iter()
-            .all(|allowed| !allowed.contains(&Outcome::Progress))
-    );
     assert!(
         run.steps[0]
             .error
@@ -2906,11 +2886,14 @@ fn global_attempt_limit_counts_human_visits_across_resume_and_freezes_snapshot()
 }
 
 #[test]
-fn legacy_managed_snapshot_without_global_limit_remains_unlimited_after_resume() {
+fn managed_snapshot_without_global_limit_remains_unlimited_after_resume() {
     let fixture = Fixture::new();
     let mut config = config();
     let mut step = config.pipelines[0].steps[2].clone();
-    step.transitions = vec![];
+    step.transitions = vec![baton_core::domain::project::Transition {
+        outcome: Outcome::Completed,
+        to: None,
+    }];
     config.pipelines[0].steps = vec![step];
     let mut snapshot = serde_json::to_value(&config).unwrap();
     snapshot["pipelines"][0]
@@ -2918,10 +2901,10 @@ fn legacy_managed_snapshot_without_global_limit_remains_unlimited_after_resume()
         .unwrap()
         .remove("maxAttempts");
     let mut run: PipelineRun = serde_json::from_value(serde_json::json!({
-        "id":"legacy-unlimited", "pipelineId":"draft", "task":"task", "startedAt":"2026-01-01T00:00:00Z",
+        "id":"unlimited", "pipelineId":"draft", "task":"task", "startedAt":"2026-01-01T00:00:00Z",
         "status":"failed", "currentStep":"review", "steps":[], "configSnapshot":snapshot,
-        "worktree":{"owner":"legacy-unlimited","path":"/tmp/legacy","branch":"task/legacy","baseRevision":"abc","lifecycle":"active","cleanupOutcome":"retained"},
-        "events":[{"runId":"legacy-unlimited","status":"failed","occurredAt":"2026-01-01T00:00:00Z","message":"Run interrupted by server restart"}]
+        "worktree":{"owner":"unlimited","path":"/tmp/unlimited","branch":"task/unlimited","baseRevision":"abc","lifecycle":"active","cleanupOutcome":"retained"},
+        "events":[{"runId":"unlimited","status":"failed","occurredAt":"2026-01-01T00:00:00Z","message":"Run interrupted by server restart"}]
     })).unwrap();
     run.steps = (1..=50)
         .map(|attempt| StepRun {
@@ -2947,7 +2930,7 @@ fn legacy_managed_snapshot_without_global_limit_remains_unlimited_after_resume()
     let worktree = repo
         .worktree_manager()
         .unwrap()
-        .allocate("legacy-unlimited")
+        .allocate("unlimited")
         .unwrap();
     run.worktree = Some(worktree);
     run.status = Status::Running;
@@ -2957,7 +2940,7 @@ fn legacy_managed_snapshot_without_global_limit_remains_unlimited_after_resume()
     repo.recover_interrupted().unwrap();
     let tasks = FilesystemTaskRepository(fixture.0.clone());
     let resumed = baton_core::features::runs::resume_interrupted_run(
-        "legacy-unlimited",
+        "unlimited",
         &repo,
         &tasks,
         &ResumeFactory,
@@ -2979,7 +2962,7 @@ fn legacy_managed_snapshot_without_global_limit_remains_unlimited_after_resume()
         resumed.steps.last().unwrap().output.as_deref(),
         Some("Verified")
     );
-    let persisted = repo.load("legacy-unlimited").unwrap();
+    let persisted = repo.load("unlimited").unwrap();
     assert_eq!(persisted.steps.len(), 51);
     assert_eq!(persisted.steps.last().unwrap().status, Status::Succeeded);
     assert_eq!(

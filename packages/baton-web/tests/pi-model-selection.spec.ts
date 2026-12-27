@@ -1,15 +1,12 @@
 import { expect, test } from "@playwright/test";
 import type { Agent } from "../lib/generated/Agent";
 
-test("a legacy Rig agent can migrate to Pi and select a model without credentials", async ({
-	page,
-}) => {
+test("an agent can switch to Pi and select a model", async ({ page }) => {
 	let savedAgent: Agent = {
 		id: "pi-agent",
 		instructions: "Write clearly",
-		provider: "rig",
-		model: "openai/legacy-model",
-		credentialId: "legacy-credential",
+		provider: "fake",
+		model: null,
 		skillIds: [],
 	};
 	await page.route("**/api/**", async (route) => {
@@ -34,9 +31,6 @@ test("a legacy Rig agent can migrate to Pi and select a model without credential
 						skills: [],
 					},
 				});
-			case "/api/credentials":
-			case "/api/credential-types":
-				return route.fulfill({ json: [] });
 			default:
 				return route.fulfill({ json: {} });
 		}
@@ -44,11 +38,7 @@ test("a legacy Rig agent can migrate to Pi and select a model without credential
 
 	await page.goto("/agents");
 	await page.getByRole("button", { name: /pi-agent/ }).click();
-	await expect(page.getByText(/Rig is no longer supported/)).toBeVisible();
 	await page.getByRole("combobox", { name: "Runtime (required)" }).click();
-	await expect(
-		page.getByRole("option", { name: "Rig", exact: true }),
-	).toHaveCount(0);
 	await page.getByRole("option", { name: "Pi CLI" }).click();
 	const model = page.getByRole("combobox", { name: "Pi model" });
 	await expect(model).toContainText("Pi default");
@@ -58,7 +48,6 @@ test("a legacy Rig agent can migrate to Pi and select a model without credential
 	await page.getByRole("option", { name: "high", exact: true }).click();
 	await page.getByRole("button", { name: "Save agent" }).click();
 	await expect.poll(() => savedAgent?.model).toBe("openrouter/org/model");
-	await expect.poll(() => savedAgent?.credentialId).toBeNull();
 
 	await page.reload();
 	await page.getByRole("button", { name: /pi-agent/ }).click();

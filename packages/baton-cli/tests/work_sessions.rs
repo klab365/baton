@@ -15,7 +15,7 @@ impl Fixture {
             &path,
             &json!({
                 "schemaVersion": 7,
-                "agents": [{"id":"worker", "systemPrompt":"Follow the original issue and its acceptance criteria", "skillIds":[]}],
+                "agents": [{"id":"worker", "instructions":"Follow the original issue and its acceptance criteria", "skillIds":[]}],
                 "pipelines": [{"id":"factory", "steps":[
                     {"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "transitions":[
                         {"outcome":"revise", "to":"build"},
@@ -523,7 +523,7 @@ async fn execute_refuses_human_steps_without_advancing() {
 }
 
 #[tokio::test]
-async fn unconfigured_progress_is_rejected_without_advancing() {
+async fn unconfigured_outcome_is_rejected_without_advancing() {
     let f = Fixture::new();
     let mut config = common::read_config(&f.path);
     config["pipelines"][0]["steps"][0]["transitions"] =
@@ -540,10 +540,10 @@ async fn unconfigured_progress_is_rejected_without_advancing() {
         !next["allowedOutcomes"]
             .as_array()
             .unwrap()
-            .contains(&json!("progress"))
+            .contains(&json!("blocked"))
     );
     assert!(
-        f.submit(&app, &run, "progress")
+        f.submit(&app, &run, "blocked")
             .await
             .unwrap_err()
             .contains("not allowed")

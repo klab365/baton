@@ -252,10 +252,7 @@ impl WorkApplication {
                 })();
                 let mut runtime = match setup {
                     Ok(runtime) => runtime,
-                    Err(error) => {
-                        let migration = error
-                            .starts_with("Rig execution was removed.")
-                            .then_some(error);
+                    Err(_) => {
                         self.mediator
                             .send(FailWork {
                                 id: id.clone(),
@@ -264,12 +261,10 @@ impl WorkApplication {
                                 attempt,
                                 input: recorded_input,
                                 failure: WorkFailure::Runtime,
-                                failure_detail: migration.clone(),
+                                failure_detail: None,
                             })
                             .await?;
-                        return Err(
-                            migration.unwrap_or_else(|| WorkFailure::Runtime.message().into())
-                        );
+                        return Err(WorkFailure::Runtime.message().into());
                     }
                 };
                 let history_required = if let Some(agent) = &agent {

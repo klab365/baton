@@ -12,7 +12,6 @@ instructions: |2
   - Add `Closes #<id>` only when the task names an issue.
 provider: pi
 model: openai-codex/gpt-5.6-luna
-credentialId: null
 skillIds:
 - factory-publication
 allowedTools:

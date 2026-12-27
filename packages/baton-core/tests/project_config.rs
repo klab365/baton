@@ -3,8 +3,8 @@ use baton_core::domain::project::{ProjectConfig, parse_config};
 fn example() -> serde_json::Value {
     serde_json::json!({
         "schemaVersion": 7,
-        "agents":[{"id":"writer", "systemPrompt":"Write clearly", "provider":"rig", "model":"openai/gpt-4.1", "credentialId":null, "rules":[], "skillIds":["style"]}],
-        "pipelines":[{"id":"draft", "name":"Draft", "steps":[
+        "agents":[{"id":"writer", "instructions":"Write clearly", "provider":"pi", "model":"openai/gpt-4.1", "skillIds":["style"]}],
+        "pipelines":[{"id":"draft", "steps":[
             {"id":"plan", "name":"Plan", "type":"agent", "agentId":"writer", "transitions":[{"outcome":"completed", "to":"build"}]},
             {"id":"build", "name":"Build", "type":"agent", "agentId":"writer", "transitions":[{"outcome":"completed", "to":"review"}]},
             {"id":"review", "name":"Review", "type":"agent", "agentId":"writer", "transitions":[{"outcome":"completed", "to":null}]}
@@ -22,41 +22,6 @@ fn agent_thinking_level_is_optional_and_round_trips() {
     assert!(parse_config(&example().to_string()).is_ok());
     value["agents"][0]["thinkingLevel"] = serde_json::json!("unlimited");
     assert!(parse_config(&value.to_string()).is_err());
-}
-
-#[test]
-fn legacy_pipeline_names_are_accepted_but_not_serialized() {
-    use baton_core::domain::project::Pipeline;
-
-    let legacy = serde_json::json!({"id":"stable-id", "name":"Old display name", "steps":[]});
-    let pipeline: Pipeline = serde_json::from_value(legacy).unwrap();
-    assert_eq!(pipeline.id, "stable-id");
-    let saved = serde_json::to_value(&pipeline).unwrap();
-    assert_eq!(saved, serde_json::json!({"id":"stable-id", "steps":[]}));
-    assert_eq!(serde_json::from_value::<Pipeline>(saved).unwrap(), pipeline);
-    assert!(
-        serde_json::from_value::<Pipeline>(serde_json::json!({
-            "id":"stable-id", "steps":[], "unexpected":true
-        }))
-        .is_err()
-    );
-}
-
-#[test]
-fn migrates_only_exact_legacy_marker() {
-    assert_eq!(
-        parse_config(r#"{"schemaVersion":1}"#).unwrap(),
-        ProjectConfig::CURRENT
-    );
-    for input in [
-        r#"{"schemaVersion":1,"secret":"x"}"#,
-        r#"{"schemaVersion":0}"#,
-        r#"{"schemaVersion":99}"#,
-        "{}",
-        "not json",
-    ] {
-        assert!(parse_config(input).is_err(), "{input}");
-    }
 }
 
 #[test]
@@ -111,39 +76,15 @@ fn roundtrip_preserves_pipeline_step_order_and_configuration() {
 }
 
 #[test]
-fn legacy_progress_is_readable_but_not_a_pipeline_transition() {
-    use baton_core::domain::project::Outcome;
-    assert_eq!(
-        serde_json::from_str::<Outcome>("\"progress\"").unwrap(),
-        Outcome::Progress
-    );
-    let historical: baton_core::domain::pipeline::PipelineRun = serde_json::from_value(serde_json::json!({
-        "id":"old", "pipelineId":"draft", "task":"task", "startedAt":"then",
-        "endedAt":null, "durationMs":null, "status":"running",
-        "steps":[{"stepId":"build", "agentId":"writer", "status":"succeeded", "input":null, "output":"partial", "error":null, "outcome":"progress", "attempt":1}]
-    })).unwrap();
-    assert_eq!(historical.steps[0].outcome, Some(Outcome::Progress));
-    let mut value = example();
-    value["pipelines"][0]["steps"][0]["transitions"] =
-        serde_json::json!([{"outcome":"progress", "to":"plan"}]);
-    assert!(
-        parse_config(&value.to_string())
-            .unwrap_err()
-            .contains("only supported in historical run data")
-    );
-}
-
-#[test]
-fn legacy_system_prompt_and_optional_step_prompt_are_compatible() {
+fn step_prompt_is_optional() {
     let config: ProjectConfig = serde_json::from_value(serde_json::json!({
         "schemaVersion": 7,
-        "agents": [{"id":"writer", "systemPrompt":"Write clearly", "skillIds":[]}],
+        "agents": [{"id":"writer", "instructions":"Write clearly", "skillIds":[]}],
         "pipelines": [{"id":"draft", "steps":[{"id":"write", "name":"Write", "type":"agent", "agentId":"writer"}]}]
     })).unwrap();
     assert_eq!(config.agents[0].instructions, "Write clearly");
     let saved = serde_json::to_value(config).unwrap();
     assert_eq!(saved["agents"][0]["instructions"], "Write clearly");
-    assert!(saved["agents"][0].get("systemPrompt").is_none());
     assert_eq!(saved["pipelines"][0]["steps"][0]["prompt"], "");
 }
 
@@ -209,7 +150,7 @@ fn actionable_validation_failures() {
             "agentId: unknown reference",
         ),
         (
-            "/agents/0/systemPrompt",
+            "/agents/0/instructions",
             serde_json::json!(" "),
             "agent.instructions must not be empty",
         ),
@@ -231,7 +172,7 @@ fn actionable_validation_failures() {
         (
             "/schemaVersion",
             serde_json::json!(5),
-            "Legacy runtime profiles are no longer supported",
+            "Unsupported schemaVersion",
         ),
     ] {
         let mut value = example();

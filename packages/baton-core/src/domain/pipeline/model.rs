@@ -97,15 +97,12 @@ pub struct PipelineRun {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub events: Vec<RunEvent>,
-    /// Complete, persisted runtime transcript. Empty for runs recorded before tracing.
+    /// Complete, persisted runtime transcript.
     #[serde(default)]
     pub trace: Vec<RunTraceEntry>,
     pub status: Status,
     pub steps: Vec<StepRun>,
-    #[serde(
-        default,
-        deserialize_with = "crate::domain::project::deserialize_optional_snapshot"
-    )]
+    #[serde(default)]
     pub config_snapshot: Option<ProjectConfig>,
     #[serde(default)]
     pub current_step: Option<String>,

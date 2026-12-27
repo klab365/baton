@@ -7,7 +7,7 @@ pub struct Task {
     pub id: String,
     #[serde(default)]
     pub title: String,
-    #[serde(default, alias = "prompt")]
+    #[serde(default)]
     pub description: String,
     pub pipeline_id: String,
     #[serde(default)]

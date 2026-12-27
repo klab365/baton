@@ -20,7 +20,6 @@ pub struct ProjectConfig {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Agent {
     pub id: String,
-    #[serde(alias = "systemPrompt")]
     pub instructions: String,
     #[serde(rename = "provider", default)]
     #[ts(rename = "provider")]
@@ -28,7 +27,6 @@ pub struct Agent {
     #[serde(with = "agent_model")]
     #[ts(type = "string | null")]
     pub model: Option<RuntimeModel>,
-    pub credential_id: Option<String>,
     pub skill_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -101,7 +99,6 @@ pub enum PipelineStepKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    Progress,
     Completed,
     Approved,
     Responded,
@@ -131,9 +128,8 @@ pub struct Skill {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeKind {
-    #[default]
-    Rig,
     Fake,
+    #[default]
     Pi,
 }
 
@@ -199,7 +195,6 @@ impl From<domain::Agent> for Agent {
             instructions: value.instructions,
             runtime_kind: value.runtime_kind.into(),
             model: value.model.map(Into::into),
-            credential_id: value.credential_id,
             skill_ids: value.skill_ids,
         }
     }
@@ -214,7 +209,6 @@ impl From<Agent> for domain::Agent {
             instructions: value.instructions,
             runtime_kind: value.runtime_kind.into(),
             model: value.model.map(Into::into),
-            credential_id: value.credential_id,
             skill_ids: value.skill_ids,
         }
     }
@@ -313,7 +307,6 @@ impl From<PipelineStep> for domain::PipelineStep {
 impl From<domain::Outcome> for Outcome {
     fn from(value: domain::Outcome) -> Self {
         match value {
-            domain::Outcome::Progress => Self::Progress,
             domain::Outcome::Completed => Self::Completed,
             domain::Outcome::Approved => Self::Approved,
             domain::Outcome::Responded => Self::Responded,
@@ -328,7 +321,6 @@ impl From<domain::Outcome> for Outcome {
 impl From<Outcome> for domain::Outcome {
     fn from(value: Outcome) -> Self {
         match value {
-            Outcome::Progress => Self::Progress,
             Outcome::Completed => Self::Completed,
             Outcome::Approved => Self::Approved,
             Outcome::Responded => Self::Responded,
@@ -383,7 +375,6 @@ impl From<Skill> for domain::Skill {
 impl From<CoreRuntimeKind> for RuntimeKind {
     fn from(value: CoreRuntimeKind) -> Self {
         match value {
-            CoreRuntimeKind::Rig => Self::Rig,
             CoreRuntimeKind::Fake => Self::Fake,
             CoreRuntimeKind::Pi => Self::Pi,
         }
@@ -393,7 +384,6 @@ impl From<CoreRuntimeKind> for RuntimeKind {
 impl From<RuntimeKind> for CoreRuntimeKind {
     fn from(value: RuntimeKind) -> Self {
         match value {
-            RuntimeKind::Rig => Self::Rig,
             RuntimeKind::Fake => Self::Fake,
             RuntimeKind::Pi => Self::Pi,
         }

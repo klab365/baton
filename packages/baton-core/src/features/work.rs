@@ -770,12 +770,7 @@ async fn next_work_handler(
     } else {
         None
     };
-    let loop_pause = run.status == Status::WaitingHuman
-        && (run.review_pause.is_some()
-            || !run
-                .steps
-                .iter()
-                .any(|attempt| attempt.status == Status::WaitingHuman));
+    let loop_pause = run.status == Status::WaitingHuman && run.review_pause.is_some();
     let agent = (!loop_pause && run.status == Status::Running)
         .then(|| step.as_ref().filter(|step| !step.is_human()))
         .flatten()
@@ -804,10 +799,7 @@ async fn next_work_handler(
         run_id: run.id.clone(),
         revision: session.revision,
         status: run.status.clone(),
-        review_pause: run
-            .review_pause
-            .clone()
-            .or_else(|| loop_pause.then(|| "Legacy review-loop pause".into())),
+        review_pause: run.review_pause.clone(),
         workspace: session.workspace.clone(),
         allowed_outcomes: if loop_pause {
             vec![Outcome::Responded]
@@ -1143,16 +1135,7 @@ async fn respond_work_handler(
     let mut run = resources.runs.load(&command.id)?;
     validate_workspace(&run, &resources.workspace)?;
     let action = command.action;
-    let legacy_loop_pause = run.status == Status::WaitingHuman
-        && !run
-            .steps
-            .iter()
-            .any(|step| step.status == Status::WaitingHuman);
-    if run.review_pause.is_some() || legacy_loop_pause {
-        let reason = run
-            .review_pause
-            .clone()
-            .unwrap_or_else(|| "Legacy review-loop pause".into());
+    if let Some(reason) = run.review_pause.clone() {
         let session = run
             .session
             .as_ref()
@@ -1226,7 +1209,7 @@ mod tests {
             "id":"old-run", "pipelineId":"p", "task":"original task", "startedAt":"then",
             "status":"succeeded", "handoff":"previous result",
             "steps":[{"stepId":"build","agentId":"builder","status":"succeeded","output":"done","attempt":1}],
-            "configSnapshot":{"schemaVersion":7,"agents":[{"id":"builder","instructions":"role","provider":"rig","skillIds":[]}],"pipelines":[{"id":"p","steps":[{"id":"build","name":"Build","type":"agent","agentId":"builder"}]}]},
+            "configSnapshot":{"schemaVersion":7,"agents":[{"id":"builder","instructions":"role","provider":"pi","skillIds":[]}],"pipelines":[{"id":"p","steps":[{"id":"build","name":"Build","type":"agent","agentId":"builder"}]}]},
             "session":{"workspace":"/tmp/work","revision":3,"maxAttempts":50,"checks":[],"submissions":[]}
         })).unwrap();
 
@@ -1294,7 +1277,7 @@ mod tests {
             "id":"external", "pipelineId":"p", "task":"task", "startedAt":"now",
             "status":"running", "currentStep":"review",
             "steps":[{"stepId":"review","agentId":"reviewer","status":"running","attempt":1}],
-            "configSnapshot":{"schemaVersion":7,"agents":[{"id":"reviewer","systemPrompt":"prompt","credentialId":"credential","skillIds":[]}],"pipelines":[{"id":"p","steps":[
+            "configSnapshot":{"schemaVersion":7,"agents":[{"id":"reviewer","instructions":"prompt","skillIds":[]}],"pipelines":[{"id":"p","steps":[
                 {"id":"review","name":"Review","type":"agent","agentId":"reviewer","transitions":[{"outcome":"revise","to":"build"}]},
                 {"id":"build","name":"Build","type":"human","transitions":[{"outcome":"responded","to":null},{"outcome":"approved","to":null},{"outcome":"rejected","to":null}]}
             ]}]},
@@ -1333,7 +1316,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_submission_without_structured_handoff_deserializes() {
+    fn submission_without_structured_handoff_deserializes() {
         let submission: WorkSubmission = serde_json::from_value(serde_json::json!({
             "revision":0,"stepId":"review","attempt":1,"outcome":"approved","summary":"ok"
         }))

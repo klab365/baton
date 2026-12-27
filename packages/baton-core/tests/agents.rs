@@ -29,7 +29,7 @@ impl ProjectConfigRepository for MemoryRepository {
 
 fn fixture() -> (MemoryRepository, ProjectConfig) {
     let config: ProjectConfig = serde_json::from_str(
-        r#"{"schemaVersion":7,"agents":[{"id":"writer","systemPrompt":"Write clearly","provider":"rig","model":"openai/gpt-4.1","credentialId":null,"skillIds":[]}],"pipelines":[{"id":"draft","name":"Draft and review","steps":[{"id":"write","name":"Write","type":"agent","agentId":"writer","transitions":[{"outcome":"completed","to":null}]}]}]}"#,
+        r#"{"schemaVersion":7,"agents":[{"id":"writer","instructions":"Write clearly","provider":"pi","model":"openai/gpt-4.1","skillIds":[]}],"pipelines":[{"id":"draft","steps":[{"id":"write","name":"Write","type":"agent","agentId":"writer","transitions":[{"outcome":"completed","to":null}]}]}]}"#,
     ).unwrap();
     (
         MemoryRepository(Mutex::new(ConfigSnapshot {

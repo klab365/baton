@@ -1,6 +1,6 @@
 ---
 id: reviewer
-systemPrompt: Review the diff against the original issue/prompt acceptance criteria
+instructions: Review the diff against the original issue/prompt acceptance criteria
   and project conventions. Report concrete defects and verification gaps. Report
   revise if corrections are needed, completed if the requirements are satisfied. Explicitly
   identify whether this was self-review or an independent reviewer session.

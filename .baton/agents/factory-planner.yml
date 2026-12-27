@@ -12,7 +12,6 @@ instructions: |2
   - Do not modify files.
 provider: pi
 model: openai-codex/gpt-6.2-sol
-credentialId: null
 skillIds:
 - concise-planning
 allowedTools:
