@@ -69,6 +69,24 @@ fn run_ralph_loop(
 
 const CANCELLATION_POLL: Duration = Duration::from_millis(250);
 
+/// The failure message once a step's deadline has passed.
+pub fn step_timeout(step: &PipelineStep, deadline: Option<Instant>) -> Option<String> {
+    deadline.filter(|at| Instant::now() >= *at).map(|_| {
+        format!(
+            "Step {} timed out after {} seconds",
+            step.id,
+            step.timeout_seconds().unwrap_or_default()
+        )
+    })
+}
+
+pub fn agent_step_cancelled<'a>(
+    cancelled: &'a dyn Fn() -> bool,
+    deadline: Option<Instant>,
+) -> impl Fn() -> bool + 'a {
+    move || cancelled() || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
 /// Reports whether a run was cancelled. Runtimes call this in tight loops, so the
 /// persisted record is read at most once per poll interval. An unreadable record is not a
 /// cancellation; the lease checks around every write report such failures.
@@ -1180,6 +1198,10 @@ pub fn execute_graph(
             .clone();
         let usage = std::cell::RefCell::new(None);
         let completed_iteration_usage = std::cell::RefCell::new(None);
+        let agent_deadline = step
+            .timeout_seconds()
+            .map(|seconds| step_clock + std::time::Duration::from_secs(u64::from(seconds)));
+        let agent_cancelled = agent_step_cancelled(&cancelled, agent_deadline);
         let result = if history_unavailable {
             Err("Runtime does not support resuming this agent's session".to_owned())
         } else {
@@ -1190,6 +1212,9 @@ pub fn execute_graph(
                 if cancelled() {
                     break Err("Run cancelled".into());
                 }
+                if let Some(error) = step_timeout(step, agent_deadline) {
+                    break Err(error);
+                }
                 let max_iterations = step.max_attempts.unwrap_or(MAX_RALPH_ITERATIONS as u32);
                 let mut iteration = 0;
                 let loop_result = run_ralph_loop(
@@ -1199,6 +1224,9 @@ pub fn execute_graph(
                         iteration += 1;
                         if cancelled() {
                             return Err("Run cancelled".into());
+                        }
+                        if let Some(error) = step_timeout(step, agent_deadline) {
+                            return Err(error);
                         }
                         let attempt_number = run.steps[index].attempt;
                         let live_iteration_usage = std::cell::RefCell::new(None);
@@ -1255,10 +1283,16 @@ pub fn execute_graph(
                                     allowed_outcomes: &allowed_outcomes,
                                     session,
                                 },
-                                &cancelled,
+                                &agent_cancelled,
                                 &mut observer,
                             )
-                            .map_err(|error| error.to_string())?;
+                            .map_err(|error| {
+                                step_timeout(step, agent_deadline)
+                                    .unwrap_or_else(|| error.to_string())
+                            })?;
+                        if let Some(error) = step_timeout(step, agent_deadline) {
+                            return Err(error);
+                        }
                         let elapsed_ms = started.elapsed().as_millis();
                         if let Some(next) = turn.usage {
                             let previous = completed_iteration_usage.borrow_mut().take();
@@ -1309,7 +1343,12 @@ pub fn execute_graph(
                     decision,
                     report_error,
                 ) {
-                    Ok(response) => break Ok(response),
+                    Ok(response) => {
+                        if let Some(error) = step_timeout(step, agent_deadline) {
+                            break Err(error);
+                        }
+                        break Ok(response);
+                    }
                     Err(error) if retries < MAX_REPORT_RETRIES => {
                         retries += 1;
                         let repair = report_repair_prompt(&error, &allowed_outcomes);
@@ -1395,6 +1434,7 @@ pub fn execute_graph(
                 if usage.is_some() {
                     run.steps[index].usage = usage;
                 }
+                loop_message = Some(error.clone());
                 run.steps[index].status = Status::Failed;
                 run.steps[index].error = Some(error.chars().take(4096).collect());
                 run.status = Status::Failed;
@@ -1420,6 +1460,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn agent_deadline_cancels_without_confusing_user_cancellation() {
+        let user_cancelled = || false;
+        let expired = agent_step_cancelled(
+            &user_cancelled,
+            Some(Instant::now() - std::time::Duration::from_secs(1)),
+        );
+        assert!(expired());
+        let unlimited = agent_step_cancelled(&user_cancelled, None);
+        assert!(!unlimited());
+        let user_cancelled = || true;
+        assert!(agent_step_cancelled(&user_cancelled, None)());
+    }
+
+    #[test]
     fn report_validation_error_is_forwarded_to_the_repair_path() {
         let step = PipelineStep {
             id: "step".into(),
@@ -1429,6 +1483,7 @@ mod tests {
                 agent_id: "agent".into(),
                 prompt: String::new(),
                 include_task: None,
+                timeout_seconds: None,
             },
             transitions: vec![crate::domain::project::Transition {
                 outcome: Outcome::Completed,

@@ -62,6 +62,7 @@ async fn pipeline_crud_validates_and_preserves_project_configuration() {
         agent_id: "missing".into(),
         prompt: String::new(),
         include_task: None,
+        timeout_seconds: None,
     };
     assert!(matches!(
         pipelines::mutate(&repository, &snapshot.revision, Mutation::Create(invalid)).await,

@@ -85,6 +85,9 @@ pub enum PipelineStepKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         include_task: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        timeout_seconds: Option<u32>,
     },
     Human,
     Shell {
@@ -254,10 +257,12 @@ impl From<domain::PipelineStep> for PipelineStep {
                     agent_id,
                     prompt,
                     include_task,
+                    timeout_seconds,
                 } => PipelineStepKind::Agent {
                     agent_id,
                     prompt,
                     include_task,
+                    timeout_seconds,
                 },
                 domain::PipelineStepKind::Human => PipelineStepKind::Human,
                 domain::PipelineStepKind::Shell {
@@ -284,10 +289,12 @@ impl From<PipelineStep> for domain::PipelineStep {
                     agent_id,
                     prompt,
                     include_task,
+                    timeout_seconds,
                 } => domain::PipelineStepKind::Agent {
                     agent_id,
                     prompt,
                     include_task,
+                    timeout_seconds,
                 },
                 PipelineStepKind::Human => domain::PipelineStepKind::Human,
                 PipelineStepKind::Shell {

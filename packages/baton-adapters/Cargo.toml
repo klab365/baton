@@ -25,4 +25,5 @@ tempfile = "3.27.0"
 libc = "0.2"
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 http = "1"

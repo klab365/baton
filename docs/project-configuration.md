@@ -18,7 +18,7 @@ model: openai/gpt-4.1
 skillIds: []
 ```
 
-Pipelines contain an `id` and a nonempty ordered `steps` array. Each step has a `type`: `agent` requires `agentId`, and agent steps may define a `prompt` for their specific task, `human` waits for a decision, and `shell` requires `command` and optionally accepts `timeoutSeconds`. Steps do not contain runtime or credential configuration. Transitions refer to step IDs within the pipeline.
+Pipelines contain an `id` and a nonempty ordered `steps` array. Each step has a `type`: `agent` requires `agentId`, and agent steps may define a `prompt` for their specific task, `human` waits for a decision, and `shell` requires `command` and optionally accepts `timeoutSeconds`. Agent and shell steps may set `timeoutSeconds` from 1 to 86400; for an agent this bounds the entire step attempt, including agent rounds and report corrections. An agent without the field has no time limit; a shell step without it retains its 300-second default. On agent timeout, Pi and children in its process group are killed; deliberately detached processes, such as background services, keep running. Project tasks that start such a service must also stop it. Steps do not contain runtime or credential configuration. Transitions refer to step IDs within the pipeline.
 
 ```yaml
 steps:

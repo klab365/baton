@@ -403,13 +403,13 @@ async fn fake_agent_returns_required_structured_handoff() {
 
 #[tokio::test]
 async fn execute_command_steps_record_success_and_failure() {
-    for (command, expected) in [("printf done", "succeeded"), ("exit 1", "failed")] {
+    for (command, expected) in [("printf done", "succeeded"), ("sleep 5; exit 1", "failed")] {
         let f = Fixture::new();
         common::write_config(
             &f.path,
             &json!({
                 "schemaVersion": 7, "agents": [],
-                "pipelines": [{"id":"factory", "steps":[{"id":"check", "name":"Check", "type":"shell", "command":command, "transitions":[{"outcome":"completed", "to":null}, {"outcome":"failed", "to":null}]}]}]
+                "pipelines": [{"id":"factory", "steps":[{"id":"check", "name":"Check", "type":"shell", "command":command, "timeoutSeconds":1, "transitions":[{"outcome":"completed", "to":null}, {"outcome":"failed", "to":null}]}]}]
             }),
         );
         let app = f.app();

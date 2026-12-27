@@ -325,6 +325,75 @@ printf 'FINAL ANSWER'
 
 #[cfg(unix)]
 #[test]
+fn agent_timeout_fails_and_persists_without_retrying() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let bin = f.path.join("fake-bin");
+    fs::create_dir(&bin).unwrap();
+    let pi = bin.join("pi");
+    fs::write(
+        &pi,
+        "#!/bin/sh\ncat >/dev/null\necho ready > \"$PI_READY\"\nsleep 5\n",
+    )
+    .unwrap();
+    fs::set_permissions(&pi, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_config(
+        &f.path,
+        &json!({
+            "schemaVersion": 7,
+            "agents": [{"id":"worker", "systemPrompt":"Implement", "provider":"pi", "skillIds":[]}],
+            "pipelines": [{"id":"factory", "steps":[
+                {"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "timeoutSeconds":1, "transitions":[{"outcome":"completed", "to":null}]}
+            ]}]
+        }),
+    );
+    let ready = f.path.join("pi-ready");
+    let start = f.value(&["start", "--issue", "Implement feature"]);
+    let mut command = f.command();
+    command
+        .env("PI_READY", &ready)
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .args(["work", "execute", "--run", start["id"].as_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut process = command.spawn().unwrap();
+    let watchdog = Instant::now();
+    loop {
+        if process.try_wait().unwrap().is_some() {
+            break;
+        }
+        if watchdog.elapsed() > Duration::from_secs(10) {
+            let _ = process.kill();
+            let _ = process.wait();
+            panic!("baton work execute exceeded the test watchdog");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = process.wait_with_output().unwrap();
+    assert!(ready.exists(), "fake Pi did not start");
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        message.contains("Step build timed out after 1 seconds"),
+        "{message}"
+    );
+    let run = f.value(&["status", "--run", start["id"].as_str().unwrap()]);
+    assert_eq!(run["status"], "failed");
+    assert_eq!(run["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(run["steps"][0]["status"], "failed");
+    assert!(
+        run["steps"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Step build timed out after 1 seconds")
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn report_corrections_are_recorded_and_do_not_use_up_iterations() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
@@ -889,6 +958,27 @@ fn start_treats_urls_ids_and_requests_as_literal_task_text() {
         assert!(saved["session"]["source"].is_null());
         assert_eq!(start["currentStep"], "build");
     }
+}
+
+#[test]
+fn warnings_go_to_stderr_and_keep_stdout_valid_json() {
+    let f = Fixture::new();
+    let skill = f.path.join(".agents/skills/broken");
+    fs::create_dir_all(&skill).unwrap();
+    // The missing closing delimiter makes the skill invalid; no agent uses it.
+    fs::write(skill.join("SKILL.md"), "---\nname: PRIVATE_MARKER").unwrap();
+    let output = f
+        .command()
+        .env_remove("RUST_LOG")
+        .args(["work", "start", "--issue", "Implement feature"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let run: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(run["status"], "running");
+    assert!(stderr.contains("Skipping invalid skill"), "{stderr}");
+    assert!(!stderr.contains("PRIVATE_MARKER"), "{stderr}");
 }
 
 #[test]
