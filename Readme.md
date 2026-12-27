@@ -31,7 +31,9 @@ cd /path/to/project
 baton
 ```
 
-On first launch Baton creates `.baton/` and initializes the project configuration automatically. Open <http://127.0.0.1:5173> for the embedded UI. `BATON_HOST` may only resolve to loopback addresses; external binding is not supported. Baton has no authentication and must not be exposed through a reverse proxy. `BATON_PORT` changes the starting port. If it is occupied, Baton uses the next available port and prints the address. For managed model execution, sign in directly in Pi, then configure agents, create a pipeline, and start a task. Follow the [Software Factory getting started guide](docs/getting-started.md) for a complete example. The `fake` runtime is available for offline testing. Agent execution requires Git; managed model execution also requires the Pi CLI on Baton's PATH.
+On first launch Baton creates `.baton/` and initializes an empty project configuration automatically, without a prompt. If the directory is not in a Git repository, Baton also runs `git init` and commits `.baton/project.yml` and `.baton/.gitignore`; this requires a configured Git identity. See [which files to commit](docs/user-guide.md#files-configuration-and-security).
+
+Open <http://127.0.0.1:5173> for the embedded UI. The CLI always binds to `127.0.0.1`; external binding is not supported. Baton has no authentication and must not be exposed through a reverse proxy. `BATON_PORT` changes the starting port. If it is occupied, Baton uses the next available port and prints the address. For managed model execution, sign in directly in Pi, then configure agents, create a pipeline, and start a task. Follow the [Software Factory getting started guide](docs/getting-started.md) for a complete example. The `fake` runtime is available for offline testing. Agent execution requires Git; managed model execution also requires the Pi CLI on Baton's PATH.
 
 A worktree is **not a sandbox**: agents may run commands with the permissions of the Baton process. Use a container, VM or dedicated OS user for stronger isolation. Task prompts and run data are local and can be sensitive.
 
@@ -48,14 +50,23 @@ Help me set up Baton for this repository. First inspect the repository, Git stat
 project instructions, and existing Baton configuration and skills without changing files
 or accessing the network. Then interview me about the project and its users, technology
 stack, preferred workflow, and capabilities I want agents to provide. Adapt your questions
-to what the repository already tells you. Summarize what you learned and recommend a
+to what the repository already tells you.
+
+Baton's documentation is at https://github.com/klab365/baton. After I approve network
+access, read docs/project-configuration.md, docs/pipelines.md and examples/demo/ before
+proposing any configuration. The goal is a working .baton/ directory with agents and one
+pipeline. Do not write .baton/project.yml yourself or copy it from another project; if it
+is missing, ask me to start `baton` once so that it is generated.
+
+Summarize what you learned and recommend a
 minimal setup and only skills that fit my answers and this repository; explain each skill's
 value and name its source and revision. Prefer existing skills. Ask for my explicit approval
 before any network access, and separately before installing each third-party skill. After
 I approve fetching a skill, inspect its source and contents and explain any concerns; do not
 install untrusted skills. Install and assign a skill only after I explicitly approve it, and
 never overwrite existing configuration, skills, or assignments. Ask before installing
-software, changing project files, starting tasks, or running agents. Report what changed,
+software, changing project files, starting tasks, or running agents. When finished, verify
+the configuration with `baton run pipelines`. Report what changed,
 checks and results, failures, and any manual steps. Do not ask me to paste secrets into this
 conversation.
 ```
