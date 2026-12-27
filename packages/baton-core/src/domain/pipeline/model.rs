@@ -41,6 +41,8 @@ pub struct StepRun {
     /// Absent means provider usage was unavailable or not collected, never zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ModelUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_decision_sequence: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,6 +113,29 @@ pub struct PipelineRun {
     pub handoff: Option<String>,
     #[serde(default)]
     pub pending_actions: Vec<crate::domain::project::Outcome>,
+    /// Explicit persisted reason for a review-loop pause; absent on legacy runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_pause: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_reset: Vec<ReviewLoopReset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_decisions: Vec<ReviewLoopDecision>,
+    #[serde(default)]
+    pub decision_sequence: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewLoopDecision {
+    pub sequence: u64,
+    pub decision: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewLoopReset {
+    pub step_id: String,
+    pub attempt: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -163,6 +188,7 @@ mod tests {
         }))
         .unwrap();
         assert!(run.trace.is_empty());
+        assert_eq!(run.review_pause, None);
         assert_eq!(run.steps[0].started_at, None);
         assert_eq!(run.steps[0].ended_at, None);
         assert_eq!(run.steps[0].duration_ms, None);

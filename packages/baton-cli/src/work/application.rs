@@ -469,7 +469,7 @@ impl WorkApplication {
                         };
                         if let Some(decision) = decision.as_ref().filter(|decision| !decision.loop_complete) {
                             let output = iteration_result(output, decision);
-                            runtime_input = format!("{loop_input}\n\nPrevious iteration result:\n{output}\n\nContinue working and call report_outcome with loop_complete=true only when complete.");
+                            runtime_input = format!("{loop_input}\n\nPrevious iteration result:\n{output}\n\nContinue your own work in this step; do not repeat completed work. Call report_outcome with loop_complete=true once your part is done.");
                             continue;
                         }
                         match baton_core::features::pipeline_engine::validate_agent_response(

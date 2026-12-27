@@ -89,17 +89,16 @@ pub fn prepare_human_resume(
         .iter()
         .find(|pipeline| pipeline.id == run.pipeline_id)
         .ok_or("Unknown pipeline")?;
-    let loop_pause = !run
+    let has_waiting_attempt = run
         .steps
         .iter()
-        .any(|attempt| attempt.status == Status::WaitingHuman)
-        && run.events.iter().rev().any(|event| {
-            event
-                .message
-                .as_deref()
-                .is_some_and(|message| message.starts_with("Possible unproductive loop:"))
-        });
+        .any(|attempt| attempt.status == Status::WaitingHuman);
+    let loop_pause =
+        run.review_pause.is_some() || (run.status == Status::WaitingHuman && !has_waiting_attempt);
     if loop_pause {
+        if run.review_pause.is_none() {
+            run.review_pause = Some("Legacy review-loop pause".into());
+        }
         if !matches!(outcome, Outcome::Responded | Outcome::Completed) {
             return Err("Expected a response to continue the paused run".into());
         }
@@ -108,7 +107,21 @@ pub fn prepare_human_resume(
             .worktree_manager()?
             .validate(&workspace.owner, workspace)?;
         run.handoff = Some(human_handoff(run.handoff.as_deref(), response)?);
+        let sequence =
+            crate::features::pipeline_engine::next_human_decision_sequence(&mut run, pipeline);
+        if !response.trim().is_empty() {
+            run.review_decisions
+                .push(crate::domain::pipeline::ReviewLoopDecision {
+                    sequence,
+                    decision: format!(
+                        "Human response after Baton review-loop pause:\n{}",
+                        response.trim()
+                    ),
+                });
+        }
+        crate::features::pipeline_engine::reset_review_loop_counts(&mut run);
         run.status = Status::Running;
+        run.review_pause = None;
         run.pending_actions.clear();
         publish(
             repository,
@@ -169,6 +182,10 @@ pub fn prepare_human_resume(
     run.steps[index].output = Some(response.into());
     run.steps[index].outcome = Some(outcome.clone());
     run.steps[index].status = Status::Succeeded;
+    let decision_sequence =
+        crate::features::pipeline_engine::next_human_decision_sequence(&mut run, pipeline);
+    run.steps[index].human_decision_sequence = Some(decision_sequence);
+    crate::features::pipeline_engine::reset_review_loop_counts(&mut run);
     run.status = Status::Running;
     run.pending_actions.clear();
     route(&mut run, pipeline, index, outcome)?;

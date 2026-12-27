@@ -10,9 +10,10 @@ steps:
   prompt: |
     - Implement the complete task.
     - The next step runs the full checks; do not run the full suite here.
-    - Report blocked if you need a decision from the requester, for example when a
-      requirement is ambiguous or a review finding cannot be resolved safely. State
-      the question and the options.
+    - Work through a large task in parts. Size or effort is not a reason to stop.
+    - Report blocked only if you need a decision or access from the requester, for
+      example when a requirement is ambiguous or a review finding cannot be resolved
+      safely. State the question and the options.
   transitions:
   - outcome: completed
     to: verify
@@ -23,7 +24,7 @@ steps:
 - id: verify
   name: Automated verification
   type: shell
-  command: mise run check-format && mise run lint && mise run check && mise run test-extensions && mise run test && mise run build
+  command: mise run check-format && mise run lint && mise run check && mise run test-extensions && mise run test && mise run test-browser && mise run build
   timeoutSeconds: 7200
   transitions:
   - outcome: completed

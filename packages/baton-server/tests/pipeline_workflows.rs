@@ -777,11 +777,217 @@ fn repeated_review_findings_pause_and_resume_after_repository_reload() {
     .unwrap();
     assert_eq!(resumed.status, Status::Succeeded);
     assert_eq!(resumed.worktree, worktree);
+    assert!(
+        resumed
+            .review_decisions
+            .iter()
+            .any(|decision| decision.decision.contains("Add the missing test"))
+    );
     assert!(resumed.steps.iter().any(|step| {
         step.input
             .as_deref()
             .is_some_and(|input| input.contains("Add the missing test"))
     }));
+}
+
+#[test]
+fn repeated_open_finding_pauses_server_run_with_persisted_reason() {
+    let fixture = Fixture::new();
+    let mut graph = config();
+    graph.pipelines[0].steps = serde_json::from_value(serde_json::json!([
+        {"id":"review", "name":"Review", "type":"agent", "agentId":"reviewer", "transitions":[
+            {"outcome":"revise", "to":"review"}, {"outcome":"completed", "to":null}
+        ]}
+    ]))
+    .unwrap();
+    let finding = |text: &str| {
+        serde_json::json!({
+        "outcome":"revise", "output":text,
+        "structured_handoff":{"version":1,"summary":text,"findings":[{"id":"F-17","status":"open","description":"Still unresolved"}]}
+    }).to_string()
+    };
+    let mut script = Script::new(&[
+        &finding("Review A"),
+        &finding("Review B"),
+        &finding("Review C"),
+    ]);
+    let paused = start_pipeline(
+        &graph,
+        "draft",
+        "task",
+        "finding-loop",
+        &mut script,
+        &fixture.repo(),
+    )
+    .unwrap();
+    assert_eq!(paused.status, Status::WaitingHuman);
+    assert!(paused.review_pause.as_deref().unwrap().contains("F-17"));
+    assert!(
+        fixture
+            .repo()
+            .load("finding-loop")
+            .unwrap()
+            .review_pause
+            .is_some()
+    );
+    let mut legacy = paused;
+    legacy.id = "legacy-loop-pause".into();
+    legacy.review_pause = None;
+    fixture.repo().save(&legacy).unwrap();
+    let mut continuation = Script::new(&[r#"{"outcome":"completed","output":"Done"}"#]);
+    let resumed = resume_human(
+        "legacy-loop-pause",
+        Outcome::Responded,
+        "Continue old run",
+        &mut continuation,
+        &fixture.repo(),
+    )
+    .unwrap();
+    assert_eq!(resumed.status, Status::Succeeded);
+}
+
+#[test]
+fn finding_loop_response_can_continue_into_a_later_human_step() {
+    let fixture = Fixture::new();
+    let mut graph = config();
+    graph.pipelines[0].steps = serde_json::from_value(serde_json::json!([
+        {"id":"review", "name":"Review", "type":"agent", "agentId":"reviewer", "transitions":[
+            {"outcome":"revise", "to":"review"}, {"outcome":"completed", "to":"help"}
+        ]},
+        {"id":"help", "name":"Help", "type":"human", "transitions":[{"outcome":"completed", "to":"finish"}]},
+        {"id":"finish", "name":"Finish", "type":"agent", "agentId":"writer", "transitions":[{"outcome":"completed", "to":null}]}
+    ])).unwrap();
+    let finding = |text: &str| {
+        serde_json::json!({
+        "outcome":"revise", "output":text,
+        "structured_handoff":{"version":1,"summary":text,"findings":[{"id":"F-17","status":"open","description":"Still unresolved"}]}
+    }).to_string()
+    };
+    let mut script = Script::new(&[
+        &finding("Review A"),
+        &finding("Review B"),
+        &finding("Review C"),
+    ]);
+    let paused = start_pipeline(
+        &graph,
+        "draft",
+        "task",
+        "finding-human",
+        &mut script,
+        &fixture.repo(),
+    )
+    .unwrap();
+    assert_eq!(paused.status, Status::WaitingHuman);
+    let mut cancellable = paused.clone();
+    cancellable.id = "finding-cancel".into();
+    fixture.repo().save(&cancellable).unwrap();
+    assert_eq!(
+        baton_core::features::runs::cancel_run(&fixture.repo(), "finding-cancel")
+            .unwrap()
+            .status,
+        Status::Cancelled
+    );
+    let mut after_review = Script::new(&[
+        &finding("Review D"),
+        &finding("Review E"),
+        r#"{"outcome":"completed","output":"Review complete"}"#,
+    ]);
+    let waiting_for_human = resume_human(
+        "finding-human",
+        Outcome::Responded,
+        "Continue",
+        &mut after_review,
+        &fixture.repo(),
+    )
+    .unwrap();
+    assert_eq!(waiting_for_human.status, Status::WaitingHuman);
+    assert!(waiting_for_human.review_pause.is_none());
+    assert_eq!(waiting_for_human.current_step.as_deref(), Some("help"));
+    let mut finish = Script::new(&[r#"{"outcome":"completed","output":"Done"}"#]);
+    let done = resume_human(
+        "finding-human",
+        Outcome::Completed,
+        "Human decision",
+        &mut finish,
+        &fixture.repo(),
+    )
+    .unwrap();
+    assert_eq!(done.status, Status::Succeeded);
+    assert_eq!(done.review_decisions.len(), 1);
+    assert!(done.review_decisions[0].decision.contains("Continue"));
+    assert!(!done.review_decisions[0].decision.contains("F-17"));
+}
+
+#[test]
+fn interleaved_server_steps_still_count_reviewer_findings() {
+    let fixture = Fixture::new();
+    let mut graph = config();
+    graph.pipelines[0].steps = serde_json::from_value(serde_json::json!([
+        {"id":"review", "name":"Review", "type":"agent", "agentId":"reviewer", "transitions":[{"outcome":"revise", "to":"build"}]},
+        {"id":"build", "name":"Build", "type":"agent", "agentId":"writer", "transitions":[{"outcome":"completed", "to":"review"}]}
+    ])).unwrap();
+    let finding = |text: &str| {
+        serde_json::json!({
+        "outcome":"revise", "output":text,
+        "structured_handoff":{"version":1,"summary":text,"findings":[{"id":"F-17","status":"open","description":"Still unresolved"}]}
+    }).to_string()
+    };
+    let mut script = Script::new(&[
+        &finding("Review A"),
+        r#"{"outcome":"completed","output":"Build A"}"#,
+        &finding("Review B"),
+        r#"{"outcome":"completed","output":"Build B"}"#,
+        &finding("Review C"),
+    ]);
+    let run = start_pipeline(
+        &graph,
+        "draft",
+        "task",
+        "interleaved-finding",
+        &mut script,
+        &fixture.repo(),
+    )
+    .unwrap();
+    assert_eq!(run.status, Status::WaitingHuman);
+    assert!(run.review_pause.as_deref().unwrap().contains("F-17"));
+}
+
+#[test]
+fn finding_loop_does_not_add_pause_before_a_configured_human_step() {
+    let fixture = Fixture::new();
+    let mut graph = config();
+    graph.pipelines[0].steps = serde_json::from_value(serde_json::json!([
+        {"id":"review", "name":"Review", "type":"agent", "agentId":"reviewer", "transitions":[
+            {"outcome":"revise", "to":"build"}, {"outcome":"failed", "to":"help"}
+        ]},
+        {"id":"build", "name":"Build", "type":"agent", "agentId":"writer", "transitions":[{"outcome":"completed", "to":"review"}]},
+        {"id":"help", "name":"Help", "type":"human", "transitions":[{"outcome":"completed", "to":null}]}
+    ])).unwrap();
+    let finding = |outcome: &str, text: &str| {
+        serde_json::json!({
+        "outcome":outcome, "output":text,
+        "structured_handoff":{"version":1,"summary":text,"findings":[{"id":"F-17","status":"open","description":"Still unresolved"}]}
+    }).to_string()
+    };
+    let mut script = Script::new(&[
+        &finding("revise", "Review A"),
+        r#"{"outcome":"completed","output":"Build A"}"#,
+        &finding("revise", "Review B"),
+        r#"{"outcome":"completed","output":"Build B"}"#,
+        &finding("failed", "Review C"),
+    ]);
+    let run = start_pipeline(
+        &graph,
+        "draft",
+        "task",
+        "human-priority",
+        &mut script,
+        &fixture.repo(),
+    )
+    .unwrap();
+    assert_eq!(run.status, Status::WaitingHuman);
+    assert_eq!(run.current_step.as_deref(), Some("help"));
+    assert!(run.review_pause.is_none());
 }
 
 #[test]
@@ -2734,6 +2940,7 @@ fn legacy_managed_snapshot_without_global_limit_remains_unlimited_after_resume()
             duration_ms: None,
             model: None,
             usage: None,
+            human_decision_sequence: None,
         })
         .collect();
     let repo = fixture.repo();

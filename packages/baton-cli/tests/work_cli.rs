@@ -486,6 +486,60 @@ printf '{"loop_complete":true,"outcome":"completed","summary":"Done","structured
 
 #[cfg(unix)]
 #[test]
+fn a_revise_outcome_ends_the_review_step_even_if_the_task_is_unfinished() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let bin = f.path.join("fake-bin");
+    fs::create_dir(&bin).unwrap();
+    let pi = bin.join("pi");
+    let calls = f.path.join("calls");
+    fs::write(&pi, format!(r##"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = '--session-dir' ]; then shift; session="$1"; fi
+  if [ "$1" = '--session-id' ]; then shift; id="$1"; fi
+  shift
+done
+cat > /dev/null
+printf x >> '{}'
+printf '{{"type":"session","id":"%s","cwd":"%s"}}\n{{"type":"message","message":{{"role":"user"}}}}\n{{"type":"message","message":{{"role":"assistant"}}}}\n' "$id" "$PWD" > "$session/test_$id.jsonl"
+printf '{{"loop_complete":false,"outcome":"revise","summary":"Needs work","structured_handoff":{{"summary":"Needs work"}}}}' > "$BATON_PI_OUTCOME_FILE"
+"##, calls.display())).unwrap();
+    fs::set_permissions(&pi, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_config(
+        &f.path,
+        &json!({
+            "schemaVersion": 7,
+            "agents": [{"id":"worker", "systemPrompt":"Review", "provider":"pi", "skillIds":[]}],
+            "pipelines": [{"id":"factory", "steps":[
+                {"id":"review", "name":"Review", "type":"agent", "agentId":"worker", "transitions":[{"outcome":"completed", "to":null}, {"outcome":"revise", "to":"build"}]},
+                {"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "transitions":[{"outcome":"completed", "to":null}]}
+            ]}]
+        }),
+    );
+    let start = f.value(&["start", "--issue", "Implement feature"]);
+    let id = start["id"].as_str().unwrap();
+    let output = f
+        .command()
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .args(["work", "execute", "--run", id])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(calls).unwrap(), "x");
+    let run = f.value(&["status", "--run", id]);
+    assert_eq!(run["steps"][0]["outcome"], "revise");
+    assert_eq!(run["currentStep"], "build");
+}
+
+#[cfg(unix)]
+#[test]
 fn refine_reuses_pi_conversation_in_the_same_worktree_and_rejects_missing_history() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();

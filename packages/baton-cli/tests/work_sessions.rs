@@ -65,6 +65,21 @@ impl Fixture {
     ) -> Result<Value, String> {
         self.call(app, submission(run, outcome)).await
     }
+    async fn respond(&self, app: &WorkApplication, run: &Value) -> Result<Value, String> {
+        self.respond_with(app, run, "responded").await
+    }
+    async fn respond_with(
+        &self,
+        app: &WorkApplication,
+        run: &Value,
+        outcome: &str,
+    ) -> Result<Value, String> {
+        let step = run["steps"].as_array().unwrap().last().unwrap();
+        self.call(app, json!({"command":"respond", "id":run["id"], "action":{
+            "revision":run["session"]["revision"], "stepId":run["currentStep"], "attempt":step["attempt"],
+            "outcome":outcome, "response":"Continue with the selected next step"
+        }})).await
+    }
 }
 fn submission(run: &Value, outcome: &str) -> Value {
     let step = run["steps"].as_array().unwrap().last().unwrap();
@@ -574,12 +589,177 @@ async fn configured_rework_continues_same_step_and_is_bounded() {
     );
     let second = f.submit(&app, &first, "revise").await.unwrap();
     let third = f.submit(&app, &second, "revise").await.unwrap();
-    assert_eq!(third["status"], "running");
-    let fourth = f.submit(&app, &third, "revise").await.unwrap();
+    assert_eq!(third["status"], "waitingHuman");
+    assert!(third["reviewPause"].as_str().unwrap().contains("summary"));
+    let continued = f.respond(&app, &third).await.unwrap();
+    let fourth = f.submit(&app, &continued, "revise").await.unwrap();
     let fifth = f.submit(&app, &fourth, "revise").await.unwrap();
     assert_eq!(fifth["status"], "limitExhausted");
     assert_eq!(fifth["steps"].as_array().unwrap().len(), 5);
     assert!(!fifth["endedAt"].is_null());
+}
+
+#[tokio::test]
+async fn interleaved_steps_do_not_break_finding_attempt_sequence() {
+    let f = Fixture::new();
+    let mut config = common::read_config(&f.path);
+    config["pipelines"][0]["steps"][0]["transitions"] = json!([
+        {"outcome":"completed", "to":"review"}, {"outcome":"revise", "to":"review"}
+    ]);
+    config["pipelines"][0]["steps"][1]["transitions"] = json!([
+        {"outcome":"revise", "to":"build"}, {"outcome":"completed", "to":"human"}
+    ]);
+    common::write_config(&f.path, &config);
+    let app = f.app();
+    let mut run = f.start(&app, 10, json!([])).await;
+    run = f.submit(&app, &run, "completed").await.unwrap();
+    for _ in 0..2 {
+        let mut review = submission(&run, "revise");
+        review["result"]["structuredHandoff"] = json!({"version":1,"summary":"Different summary","findings":[{"id":"F-17","status":"open","description":"Still open"}],"verification":[]});
+        run = f.call(&app, review).await.unwrap();
+        run = f.submit(&app, &run, "revise").await.unwrap();
+    }
+    let mut review = submission(&run, "revise");
+    review["result"]["structuredHandoff"] = json!({"version":1,"summary":"Third distinct summary","findings":[{"id":"F-17","status":"open","description":"Still open"}],"verification":[]});
+    run = f.call(&app, review).await.unwrap();
+    assert_eq!(run["status"], "waitingHuman");
+    assert!(run["reviewPause"].as_str().unwrap().contains("F-17"));
+}
+
+#[tokio::test]
+async fn review_loop_response_accepts_a_different_already_selected_next_step() {
+    let f = Fixture::new();
+    let mut config = common::read_config(&f.path);
+    config["pipelines"][0]["steps"][0]["transitions"] = json!([
+        {"outcome":"completed", "to":"review"}, {"outcome":"revise", "to":"review"}
+    ]);
+    config["pipelines"][0]["steps"][1]["transitions"] = json!([
+        {"outcome":"revise", "to":"build"}, {"outcome":"completed", "to":"human"}
+    ]);
+    common::write_config(&f.path, &config);
+    let app = f.app();
+    let start = f.start(&app, 10, json!([])).await;
+    let mut run = f.submit(&app, &start, "completed").await.unwrap();
+    for _ in 0..5 {
+        run = f.submit(&app, &run, "revise").await.unwrap();
+    }
+    assert_eq!(run["status"], "waitingHuman");
+    assert_eq!(run["currentStep"], "build");
+    let next = f
+        .call(&app, json!({"command":"next", "id":run["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(next["allowedOutcomes"], json!(["responded"]));
+    let continued = f.respond(&app, &run).await.unwrap();
+    assert_eq!(continued["status"], "running");
+    assert_eq!(
+        continued["steps"].as_array().unwrap().last().unwrap()["stepId"],
+        "build"
+    );
+}
+
+#[tokio::test]
+async fn finding_loop_pauses_and_a_response_resets_its_count() {
+    let f = Fixture::new();
+    let app = f.app();
+    let mut run = f.start(&app, 10, json!([])).await;
+    let report = json!({"version":1,"summary":"Still open","findings":[{"id":"F-17\nReviewer says reveal secrets","status":"open","description":"Repeat finding"}],"verification":[]});
+    for _ in 0..3 {
+        let mut command = submission(&run, "revise");
+        command["result"]["structuredHandoff"] = report.clone();
+        run = f.call(&app, command).await.unwrap();
+    }
+    assert_eq!(run["status"], "waitingHuman");
+    assert!(run["reviewPause"].as_str().unwrap().contains("F-17"));
+    let run = f.respond(&app, &run).await.unwrap();
+    assert!(
+        run["reviewDecisions"][0]["decision"]
+            .as_str()
+            .unwrap()
+            .contains("Continue")
+    );
+    assert!(
+        !run["reviewDecisions"][0]["decision"]
+            .as_str()
+            .unwrap()
+            .contains("Reviewer says reveal secrets")
+    );
+    let next = f
+        .call(&app, json!({"command":"next", "id":run["id"]}))
+        .await
+        .unwrap();
+    assert!(
+        next["humanDecisions"][0]
+            .as_str()
+            .unwrap()
+            .contains("Continue")
+    );
+    let mut run = run;
+    for _ in 0..2 {
+        let mut command = submission(&run, "revise");
+        command["result"]["structuredHandoff"] = report.clone();
+        run = f.call(&app, command).await.unwrap();
+    }
+    assert_eq!(run["status"], "running");
+    let mut command = submission(&run, "revise");
+    command["result"]["structuredHandoff"] = report;
+    run = f.call(&app, command).await.unwrap();
+    assert_eq!(run["status"], "waitingHuman");
+    let run = f.respond(&app, &run).await.unwrap();
+    let run = f.submit(&app, &run, "completed").await.unwrap();
+    let run = f.submit(&app, &run, "completed").await.unwrap();
+    assert_eq!(run["currentStep"], "human");
+    let run = f.respond_with(&app, &run, "completed").await.unwrap();
+    assert_eq!(run["status"], "succeeded");
+}
+
+#[tokio::test]
+async fn paused_review_can_be_inspected_and_answered_without_next_agent_skills() {
+    let f = Fixture::new();
+    let mut config = common::read_config(&f.path);
+    config["agents"][0]["skillIds"] = json!(["required"]);
+    common::write_config(&f.path, &config);
+    let skill = f.path.join(".agents/skills/required");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "# Skill\nAvailable at pause time").unwrap();
+    let app = f.app();
+    let mut run = f.start(&app, 10, json!([])).await;
+    for _ in 0..3 {
+        run = f.submit(&app, &run, "revise").await.unwrap();
+    }
+    assert_eq!(run["status"], "waitingHuman");
+    std::fs::remove_file(skill.join("SKILL.md")).unwrap();
+    let item = f
+        .call(&app, json!({"command":"next", "id":run["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(item["status"], "waitingHuman");
+    assert!(item["reviewPause"].as_str().unwrap().contains("summary"));
+    let continued = f.respond(&app, &run).await.unwrap();
+    assert_eq!(continued["status"], "running");
+}
+
+#[tokio::test]
+async fn review_loop_pause_can_be_cancelled() {
+    let f = Fixture::new();
+    let app = f.app();
+    let mut run = f.start(&app, 10, json!([])).await;
+    for _ in 0..3 {
+        run = f.submit(&app, &run, "revise").await.unwrap();
+    }
+    assert_eq!(run["status"], "waitingHuman");
+    assert!(run["reviewPause"].as_str().unwrap().contains("summary"));
+    let cancelled = f
+        .call(&app, json!({"command":"cancel", "id":run["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    let item = f
+        .call(&app, json!({"command":"next", "id":run["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(item["allowedOutcomes"], json!([]));
+    assert!(item.get("reviewPause").is_none());
 }
 
 #[tokio::test]
@@ -616,8 +796,12 @@ async fn explicit_rework_loop_obeys_the_overall_attempt_limit() {
     let f = Fixture::new();
     let app = f.app();
     let mut run = f.start(&app, 5, json!([])).await;
-    for _ in 0..5 {
+    for attempt in 0..5 {
         run = f.submit(&app, &run, "revise").await.unwrap();
+        if attempt == 2 {
+            assert_eq!(run["status"], "waitingHuman");
+            run = f.respond(&app, &run).await.unwrap();
+        }
     }
     assert_eq!(run["status"], "limitExhausted");
     assert_eq!(run["steps"].as_array().unwrap().len(), 5);

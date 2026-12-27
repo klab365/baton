@@ -14,7 +14,8 @@ instructions: |2
   - Update documentation when user-visible behavior changes.
 
   Before you report:
-  - Run the project's formatter and the checks relevant to your change.
+  - Run the formatter and linter for every language you changed, and the tests
+    relevant to your change.
   - List changed files, commands with their actual results, and remaining risks.
   - Never claim a check passed that you did not run.
   - If you could not resolve a finding or finish a requirement, say so first in the

@@ -11,6 +11,7 @@ type WorkItem = {
 	runId: string;
 	revision: number;
 	status: string;
+	reviewPause?: string | null;
 	step: { id: string; name: string; human: boolean } | null;
 	attempt: number | null;
 	allowedOutcomes: string[];
@@ -285,7 +286,7 @@ export async function drive(
 					throw new Error("Invalid human work item");
 				const context = item.lastResult?.output;
 				show(
-					`Baton ${runId} — Waiting for your decision\nStep: ${item.step.name}\nBlocked on: ${item.allowedOutcomes.join(", ")}\n\nChoose a decision above, enter a response, and confirm to continue. To leave it waiting, cancel; resume later with /baton resume ${runId}.\n\nPrior handoff:`,
+					`Baton ${runId} — Waiting for your decision\nStep: ${item.step.name}${item.reviewPause ? `\nReason: ${item.reviewPause}` : ""}\nBlocked on: ${item.allowedOutcomes.join(", ")}\n\nChoose a decision above, enter a response, and confirm to continue. To leave it waiting, cancel; resume later with /baton resume ${runId}.\n\nPrior handoff:`,
 					`human:${runId}:${item.step.id}:${item.attempt}`,
 				);
 				const handoff = context ?? "No prior handoff.";

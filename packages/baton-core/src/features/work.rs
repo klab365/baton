@@ -311,6 +311,8 @@ pub struct WorkItem {
     pub run_id: String,
     pub revision: u64,
     pub status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_pause: Option<String>,
     pub workspace: PathBuf,
     pub step: Option<PipelineStep>,
     pub attempt: Option<u32>,
@@ -446,6 +448,10 @@ fn refined_run(
             instruction,
         )?),
         pending_actions: vec![],
+        review_pause: None,
+        review_reset: Vec::new(),
+        review_decisions: Vec::new(),
+        decision_sequence: 0,
         config_snapshot: Some(config),
         session: Some(WorkSession {
             workspace: session.workspace.clone(),
@@ -591,6 +597,7 @@ fn prepare(run: &mut PipelineRun) -> Result<(), String> {
             .and_then(|config| config.agents.iter().find(|agent| agent.id == agent_id))
             .and_then(|agent| agent.model.clone()),
         usage: None,
+        human_decision_sequence: None,
     });
     Ok(())
 }
@@ -668,6 +675,10 @@ async fn start_work_handler(
         current_step: Some(pipeline.steps[0].id.clone()),
         handoff: None,
         pending_actions: vec![],
+        review_pause: None,
+        review_reset: Vec::new(),
+        review_decisions: Vec::new(),
+        decision_sequence: 0,
         config_snapshot: Some(config),
         session: Some(WorkSession {
             workspace: resources.workspace,
@@ -759,10 +770,21 @@ async fn next_work_handler(
     } else {
         None
     };
-    let agent = step
-        .as_ref()
-        .filter(|s| !s.is_human())
-        .and_then(|s| config.agents.iter().find(|a| a.id == s.agent_id()))
+    let loop_pause = run.status == Status::WaitingHuman
+        && (run.review_pause.is_some()
+            || !run
+                .steps
+                .iter()
+                .any(|attempt| attempt.status == Status::WaitingHuman));
+    let agent = (!loop_pause && run.status == Status::Running)
+        .then(|| step.as_ref().filter(|step| !step.is_human()))
+        .flatten()
+        .and_then(|step| {
+            config
+                .agents
+                .iter()
+                .find(|agent| agent.id == step.agent_id())
+        })
         .cloned();
     let mut skills = vec![];
     if let Some(agent) = &agent {
@@ -782,8 +804,16 @@ async fn next_work_handler(
         run_id: run.id.clone(),
         revision: session.revision,
         status: run.status.clone(),
+        review_pause: run
+            .review_pause
+            .clone()
+            .or_else(|| loop_pause.then(|| "Legacy review-loop pause".into())),
         workspace: session.workspace.clone(),
-        allowed_outcomes: step.as_ref().map(outcomes).unwrap_or_default(),
+        allowed_outcomes: if loop_pause {
+            vec![Outcome::Responded]
+        } else {
+            step.as_ref().map(outcomes).unwrap_or_default()
+        },
         attempt: if active {
             run.steps.last().map(|s| s.attempt)
         } else {
@@ -906,11 +936,66 @@ fn complete(
         summary
     });
     run.steps[index].outcome = Some(outcome.clone());
+    if human {
+        let sequence =
+            crate::features::pipeline_engine::next_human_decision_sequence(run, &pipeline);
+        run.steps[index].human_decision_sequence = Some(sequence);
+        crate::features::pipeline_engine::reset_review_loop_counts(run);
+    }
     run.status = Status::Running;
     run.pending_actions.clear();
     route(run, &pipeline, index, outcome)?;
+    if !human && run.status == Status::Running {
+        let finding_loop =
+            crate::features::pipeline_engine::repeated_finding(run, &pipeline, index);
+        let summary_count =
+            crate::features::pipeline_engine::repeated_unresolved_count(run, &pipeline, index);
+        let next_step = run
+            .current_step
+            .as_ref()
+            .and_then(|next| pipeline.steps.iter().find(|step| &step.id == next));
+        let target_is_human = next_step.is_some_and(PipelineStep::is_human);
+        let limit_reached = run.session.as_ref().is_some_and(|session| {
+            run.steps
+                .iter()
+                .filter(|attempt| attempt.status != Status::Pending)
+                .count()
+                >= session.max_attempts as usize
+        }) || next_step.is_some_and(|step| {
+            step.max_attempts.is_some_and(|limit| {
+                run.steps
+                    .iter()
+                    .filter(|attempt| {
+                        attempt.step_id == step.id && attempt.status != Status::Pending
+                    })
+                    .count()
+                    >= limit as usize
+            })
+        });
+        if !target_is_human
+            && !limit_reached
+            && (finding_loop.is_some() || (summary_count >= 3 && summary_count.is_multiple_of(3)))
+        {
+            let reason = if let Some((finding_id, count)) = finding_loop {
+                format!(
+                    "Review loop: step {} kept finding {finding_id} open for {count} attempts",
+                    run.steps[index].step_id
+                )
+            } else {
+                format!(
+                    "Review loop: step {} repeated the same unresolved summary {summary_count} times",
+                    run.steps[index].step_id
+                )
+            };
+            run.review_pause = Some(reason);
+            run.status = Status::WaitingHuman;
+            run.pending_actions = vec![Outcome::Responded];
+        }
+    }
     run.session.as_mut().ok_or("Missing session")?.revision += 1;
-    prepare(run)?;
+    if run.review_pause.is_none() {
+        prepare(run)?;
+    }
     if !matches!(run.status, Status::Running | Status::WaitingHuman) {
         let ended_at = utc_now();
         run.duration_ms = elapsed_ms(&run.started_at, &ended_at);
@@ -943,9 +1028,10 @@ async fn submit_work_handler(
         }
         let mut routed = run.clone();
         let (_, pipeline) = graph(&run)?;
-        route(&mut routed, pipeline, index, result.outcome.clone())?;
+        let pipeline = pipeline.clone();
+        route(&mut routed, &pipeline, index, result.outcome.clone())?;
         let repeated = result.outcome == Outcome::Blocked
-            && repeated_blocker(&run, pipeline, index, &result.summary);
+            && repeated_blocker(&run, &pipeline, index, &result.summary);
         let session = run.session.as_ref().ok_or("Missing session")?;
         let mut checks = vec![];
         if result.outcome == Outcome::Completed || routed.status == Status::Succeeded {
@@ -974,10 +1060,11 @@ async fn submit_work_handler(
                 checks,
             });
         let step_id = result.step_id.clone();
+        let outcome = result.outcome;
         complete(
             &mut run,
             index,
-            result.outcome,
+            outcome.clone(),
             result.summary,
             result.structured_handoff,
         )?;
@@ -989,7 +1076,9 @@ async fn submit_work_handler(
                 Some(repeated_blocker_message(&step_id)),
             )?;
         }
-        let message = publication_message(&run, "External worker submission accepted").to_owned();
+        let message = run.review_pause.clone().unwrap_or_else(|| {
+            publication_message(&run, "External worker submission accepted").to_owned()
+        });
         publish(resources.runs.as_ref(), &mut run, Some(message))?;
         Ok(run)
     })
@@ -1054,6 +1143,62 @@ async fn respond_work_handler(
     let mut run = resources.runs.load(&command.id)?;
     validate_workspace(&run, &resources.workspace)?;
     let action = command.action;
+    let legacy_loop_pause = run.status == Status::WaitingHuman
+        && !run
+            .steps
+            .iter()
+            .any(|step| step.status == Status::WaitingHuman);
+    if run.review_pause.is_some() || legacy_loop_pause {
+        let reason = run
+            .review_pause
+            .clone()
+            .unwrap_or_else(|| "Legacy review-loop pause".into());
+        let session = run
+            .session
+            .as_ref()
+            .ok_or("Run is not an external work session")?;
+        if run.status != Status::WaitingHuman || session.revision != action.revision {
+            return Err("Run is not accepting this response".into());
+        }
+        if run.current_step.as_deref() != Some(action.step_id.as_str())
+            || run.steps.last().map(|step| step.attempt) != Some(action.attempt)
+        {
+            return Err("Stale review-loop response; fetch next again".into());
+        }
+        if !matches!(action.outcome, Outcome::Responded | Outcome::Completed) {
+            return Err("Expected responded or completed to continue the review pause".into());
+        }
+        if action.response.len() > MAX_HANDOFF_BYTES {
+            return Err("Response exceeds 16384 bytes".into());
+        }
+        run.handoff = Some(human_handoff(run.handoff.as_deref(), &action.response)?);
+        let (_, pipeline) = graph(&run)?;
+        let pipeline = pipeline.clone();
+        let sequence =
+            crate::features::pipeline_engine::next_human_decision_sequence(&mut run, &pipeline);
+        if !action.response.trim().is_empty() {
+            run.review_decisions
+                .push(crate::domain::pipeline::ReviewLoopDecision {
+                    sequence,
+                    decision: format!(
+                        "Human response after Baton review-loop pause:\n{}",
+                        action.response.trim()
+                    ),
+                });
+        }
+        crate::features::pipeline_engine::reset_review_loop_counts(&mut run);
+        run.review_pause = None;
+        run.status = Status::Running;
+        run.pending_actions.clear();
+        run.session.as_mut().ok_or("Missing session")?.revision += 1;
+        prepare(&mut run)?;
+        publish(
+            resources.runs.as_ref(),
+            &mut run,
+            Some(format!("Human continued after {reason}")),
+        )?;
+        return Ok(run);
+    }
     let index = validate_submission(
         &run,
         action.revision,

@@ -492,7 +492,7 @@ fn same_agent_steps_receive_distinct_prompts_and_persist_exact_runtime_input() {
         runtime
             .inputs
             .iter()
-            .all(|input| input.contains("loop_complete=true only when finished"))
+            .all(|input| input.contains(STEP_LOOP_GUIDANCE))
     );
     assert_eq!(
         run.steps[0].input.as_deref(),
@@ -524,7 +524,7 @@ fn ordered_handoff_and_restart_safe_records() {
     .unwrap();
     let input_prefix =
         "Required: call report_outcome with a valid structured_handoff.\n\nStep context:\n";
-    let loop_suffix = "\n\nContinue iterating on this task until it is complete. Verify your work and call report_outcome with loop_complete=true only when finished; use false to continue.";
+    let loop_suffix = format!("\n\n{STEP_LOOP_GUIDANCE}");
     assert_eq!(
         runtime.calls[0],
         ("writer".into(), format!("{input_prefix}task{loop_suffix}"))
@@ -1032,6 +1032,10 @@ fn cancellation_cannot_interleave_an_activity_observation_transaction() {
         current_step: None,
         handoff: None,
         pending_actions: vec![],
+        review_pause: None,
+        review_reset: Vec::new(),
+        review_decisions: Vec::new(),
+        decision_sequence: 0,
     };
     repository.create(&run).unwrap();
     let observation = repository.acquire_action_lease(&run.id).unwrap();
@@ -1069,6 +1073,10 @@ fn observer_retries_until_a_cancellation_transaction_is_visible() {
         current_step: None,
         handoff: None,
         pending_actions: vec![],
+        review_pause: None,
+        review_reset: Vec::new(),
+        review_decisions: Vec::new(),
+        decision_sequence: 0,
     };
     repository.create(&run).unwrap();
     let lease = repository.acquire_action_lease(&run.id).unwrap();

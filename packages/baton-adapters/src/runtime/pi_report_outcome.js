@@ -24,7 +24,7 @@ export default function (pi) {
     label: "Report outcome",
     description: process.env.BATON_PI_REPORT_OUTCOME_DESCRIPTION,
     parameters: Type.Object({
-      loop_complete: Type.Boolean(),
+      loop_complete: Type.Boolean({ description: "Whether your own work in this step is done, not whether the whole task is done" }),
       outcome: Type.Union(allowed.map(value => Type.Literal(value))),
       summary: Type.String(),
       blocker_reason: Type.Optional(Type.String()),

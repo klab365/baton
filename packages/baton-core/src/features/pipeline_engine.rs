@@ -18,6 +18,8 @@ use std::{
 };
 
 const MAX_REPORT_RETRIES: usize = 2;
+/// Appended to every agent step so that agents finish their own part, not the whole task.
+pub const STEP_LOOP_GUIDANCE: &str = "Work until your part of this step is done, verify it, and call report_outcome with loop_complete=true. This refers to your own work, not to the whole task: if someone else must act next, your part is done. If work remains that you can do yourself, keep going, or report loop_complete=false to continue in another turn.";
 const MAX_RALPH_ITERATIONS: usize = 100;
 
 /// What an unfinished iteration achieved. Reporting may end a turn before any final text.
@@ -49,7 +51,7 @@ fn run_ralph_loop(
     for _ in 0..max_iterations {
         let iteration_input = if let Some(previous) = &previous_output {
             format!(
-                "{input}\n\nPrevious iteration result:\n{previous}\n\nContinue the work; do not repeat completed work. Call report_outcome with loop_complete=false while work remains and true only when finished."
+                "{input}\n\nPrevious iteration result:\n{previous}\n\nContinue your own work in this step; do not repeat completed work. Call report_outcome with loop_complete=true once your part is done."
             )
         } else {
             input.to_owned()
@@ -467,6 +469,10 @@ pub fn start_pipeline_for_task_with_worktree(
         current_step: Some(pipeline.steps[0].id.clone()),
         handoff: None,
         pending_actions: Vec::new(),
+        review_pause: None,
+        review_reset: Vec::new(),
+        review_decisions: Vec::new(),
+        decision_sequence: 0,
         status: Status::Running,
         steps: pipeline
             .steps
@@ -487,6 +493,7 @@ pub fn start_pipeline_for_task_with_worktree(
                 duration_ms: None,
                 model: None,
                 usage: None,
+                human_decision_sequence: None,
             })
             .collect(),
     };
@@ -542,6 +549,7 @@ fn pending(step: &PipelineStep) -> StepRun {
         duration_ms: None,
         model: None,
         usage: None,
+        human_decision_sequence: None,
     }
 }
 
@@ -551,7 +559,7 @@ pub fn with_step_prompt(input: String, step: &PipelineStep) -> String {
     } else {
         ""
     };
-    let loop_guidance = "Continue iterating on this task until it is complete. Verify your work and call report_outcome with loop_complete=true only when finished; use false to continue.";
+    let loop_guidance = STEP_LOOP_GUIDANCE;
     match &step.kind {
         crate::domain::project::PipelineStepKind::Agent { prompt, .. } if !prompt.is_empty() => {
             format!(
@@ -647,12 +655,47 @@ pub fn validate_handoff(run: &PipelineRun) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn next_human_decision_sequence(
+    run: &mut PipelineRun,
+    pipeline: &crate::domain::project::Pipeline,
+) -> u64 {
+    let legacy_count = run
+        .steps
+        .iter()
+        .filter(|attempt| {
+            attempt.status == Status::Succeeded
+                && attempt.human_decision_sequence.is_none()
+                && pipeline
+                    .steps
+                    .iter()
+                    .any(|step| step.id == attempt.step_id && step.is_human())
+        })
+        .count() as u64;
+    let latest = run
+        .steps
+        .iter()
+        .filter_map(|attempt| attempt.human_decision_sequence)
+        .chain(
+            run.review_decisions
+                .iter()
+                .map(|decision| decision.sequence),
+        )
+        .max()
+        .unwrap_or(0)
+        .max(legacy_count)
+        .max(run.decision_sequence);
+    run.decision_sequence = latest.saturating_add(1);
+    run.decision_sequence
+}
+
 /// Explicit human responses in chronological order, never agent-generated summaries.
 pub fn human_decisions(
     run: &PipelineRun,
     pipeline: &crate::domain::project::Pipeline,
 ) -> Vec<String> {
-    run.steps
+    let mut legacy_sequence = 0u64;
+    let mut decisions: Vec<(u64, usize, String)> = run
+        .steps
         .iter()
         .filter(|attempt| {
             attempt.status == Status::Succeeded
@@ -666,11 +709,29 @@ pub fn human_decisions(
             if response.is_empty() {
                 return None;
             }
-            Some(format!(
-                "Human step {} (attempt {}, outcome {:?}):\n{}",
-                attempt.step_id, attempt.attempt, attempt.outcome, response
+            let sequence = attempt.human_decision_sequence.unwrap_or_else(|| {
+                legacy_sequence += 1;
+                legacy_sequence
+            });
+            Some((
+                sequence,
+                0,
+                format!(
+                    "Human step {} (attempt {}, outcome {:?}):\n{}",
+                    attempt.step_id, attempt.attempt, attempt.outcome, response
+                ),
             ))
         })
+        .collect();
+    decisions.extend(
+        run.review_decisions
+            .iter()
+            .map(|decision| (decision.sequence, 1, decision.decision.clone())),
+    );
+    decisions.sort_by_key(|(sequence, source, _)| (*sequence, *source));
+    decisions
+        .into_iter()
+        .map(|(_, _, decision)| decision)
         .collect()
 }
 
@@ -910,7 +971,99 @@ pub(crate) fn repeated_blocker_message(step_id: &str) -> String {
 
 const LOOP_THRESHOLD: usize = 3;
 
-fn repeated_unresolved_count(
+pub(crate) fn reset_review_loop_counts(run: &mut PipelineRun) {
+    let mut reset = std::collections::HashMap::<String, u32>::new();
+    for attempt in &run.steps {
+        reset
+            .entry(attempt.step_id.clone())
+            .and_modify(|latest| *latest = (*latest).max(attempt.attempt))
+            .or_insert(attempt.attempt);
+    }
+    run.review_reset = reset
+        .into_iter()
+        .map(|(step_id, attempt)| crate::domain::pipeline::ReviewLoopReset { step_id, attempt })
+        .collect();
+}
+
+pub(crate) fn repeated_finding(
+    run: &PipelineRun,
+    pipeline: &crate::domain::project::Pipeline,
+    index: usize,
+) -> Option<(String, usize)> {
+    let current = &run.steps[index];
+    if !matches!(
+        current.outcome,
+        Some(Outcome::Blocked | Outcome::Failed | Outcome::Revise)
+    ) {
+        return None;
+    }
+    let report = current.structured_handoff.as_ref()?;
+    let mut attempts: Vec<_> = run
+        .steps
+        .iter()
+        .filter(|attempt| {
+            attempt.attempt > 0
+                && attempt.attempt <= current.attempt
+                && attempt.attempt
+                    > run
+                        .review_reset
+                        .iter()
+                        .find(|reset| reset.step_id == attempt.step_id)
+                        .map_or(0, |reset| reset.attempt)
+        })
+        .collect();
+    attempts.sort_by_key(|attempt| std::cmp::Reverse(attempt.attempt));
+    let mut counts = std::collections::HashMap::<String, usize>::new();
+    let mut candidates: std::collections::HashSet<String> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.status == crate::domain::pipeline::FindingStatus::Open)
+        .map(|finding| finding.id.clone())
+        .collect();
+    for attempt in attempts {
+        if pipeline
+            .steps
+            .iter()
+            .any(|step| step.id == attempt.step_id && step.is_human())
+            && matches!(
+                attempt.outcome,
+                Some(
+                    Outcome::Responded | Outcome::Completed | Outcome::Approved | Outcome::Rejected
+                )
+            )
+        {
+            break;
+        }
+        if attempt.step_id != current.step_id {
+            continue;
+        }
+        if !matches!(
+            attempt.outcome,
+            Some(Outcome::Blocked | Outcome::Failed | Outcome::Revise)
+        ) {
+            break;
+        }
+        let Some(previous_report) = attempt.structured_handoff.as_ref() else {
+            break;
+        };
+        candidates.retain(|id| {
+            previous_report.findings.iter().any(|finding| {
+                finding.id == *id && finding.status == crate::domain::pipeline::FindingStatus::Open
+            })
+        });
+        for id in &candidates {
+            *counts.entry(id.clone()).or_default() += 1;
+        }
+        if counts.values().any(|count| *count >= LOOP_THRESHOLD) {
+            return counts
+                .into_iter()
+                .find(|(_, count)| *count >= LOOP_THRESHOLD);
+        }
+    }
+    None
+}
+
+pub(crate) fn repeated_unresolved_count(
     run: &PipelineRun,
     pipeline: &crate::domain::project::Pipeline,
     index: usize,
@@ -940,7 +1093,16 @@ fn repeated_unresolved_count(
     let mut attempts: Vec<_> = run
         .steps
         .iter()
-        .filter(|attempt| attempt.attempt > 0 && attempt.attempt <= current.attempt)
+        .filter(|attempt| {
+            attempt.attempt > 0
+                && attempt.attempt <= current.attempt
+                && attempt.attempt
+                    > run
+                        .review_reset
+                        .iter()
+                        .find(|reset| reset.step_id == attempt.step_id)
+                        .map_or(0, |reset| reset.attempt)
+        })
         .collect();
     attempts.sort_by_key(|attempt| std::cmp::Reverse(attempt.attempt));
     for attempt in attempts {
@@ -948,7 +1110,12 @@ fn repeated_unresolved_count(
             .steps
             .iter()
             .any(|step| step.id == attempt.step_id && step.is_human())
-            && attempt.outcome == Some(Outcome::Completed)
+            && matches!(
+                attempt.outcome,
+                Some(
+                    Outcome::Completed | Outcome::Responded | Outcome::Approved | Outcome::Rejected
+                )
+            )
         {
             break;
         }
@@ -1410,17 +1577,46 @@ pub fn execute_graph(
                 let repeated =
                     outcome == Outcome::Blocked && repeated_blocker(&run, pipeline, index, &output);
                 let unresolved_count = repeated_unresolved_count(&run, pipeline, index);
+                let finding_loop = repeated_finding(&run, pipeline, index);
                 route(&mut run, pipeline, index, outcome)?;
+                let next_step = run
+                    .current_step
+                    .as_ref()
+                    .and_then(|id| pipeline.steps.iter().find(|candidate| &candidate.id == id));
+                let target_is_human = next_step.is_some_and(PipelineStep::is_human);
+                let limit_reached = pipeline.max_attempts.is_some_and(|limit| {
+                    run.steps
+                        .iter()
+                        .filter(|attempt| attempt.status != Status::Pending)
+                        .count()
+                        >= limit as usize
+                }) || next_step.is_some_and(|target| {
+                    target
+                        .max_attempts
+                        .is_some_and(|limit| step_attempt_count(&run, &target.id) >= limit as usize)
+                });
+                let summary_loop = unresolved_count >= LOOP_THRESHOLD
+                    && unresolved_count.is_multiple_of(LOOP_THRESHOLD);
                 if run.status == Status::Running
-                    && unresolved_count >= LOOP_THRESHOLD
-                    && unresolved_count.is_multiple_of(LOOP_THRESHOLD)
+                    && !target_is_human
+                    && !limit_reached
+                    && (summary_loop || finding_loop.is_some())
                 {
+                    let reason = if let Some((finding_id, count)) = finding_loop {
+                        format!(
+                            "Review loop: step {} kept finding {finding_id} open for {count} attempts",
+                            step.id
+                        )
+                    } else {
+                        format!(
+                            "Possible unproductive loop: step {} reported the same unresolved outcome and summary {unresolved_count} times (threshold {LOOP_THRESHOLD}). Review the attempts and worktree, then respond to continue or cancel.",
+                            step.id
+                        )
+                    };
+                    run.review_pause = Some(reason.clone());
                     run.status = Status::WaitingHuman;
                     run.pending_actions = vec![Outcome::Responded];
-                    loop_message = Some(format!(
-                        "Possible unproductive loop: step {} reported the same unresolved outcome and summary {unresolved_count} times (threshold {LOOP_THRESHOLD}). Review the attempts and worktree, then respond to continue or cancel.",
-                        step.id
-                    ));
+                    loop_message = Some(reason);
                 }
                 if repeated && loop_message.is_none() {
                     publish(
@@ -1507,32 +1703,36 @@ mod tests {
     #[test]
     fn ralph_loop_repeats_with_previous_output_until_completion_marker() {
         let mut calls = Vec::new();
-        let result = run_ralph_loop("task\n\nContinue iterating on this task until it is complete. Verify your work and call report_outcome with loop_complete=true only when finished; use false to continue.", MAX_RALPH_ITERATIONS, |input| {
-            calls.push(input.to_owned());
-            match calls.len() {
-                1 => Ok((
-                    "partial result".into(),
-                    TurnReport::Reported(AgentDecision {
-                        loop_complete: false,
-                        outcome: Outcome::Completed,
-                        summary: "partial".into(),
-                        structured_handoff: None,
-                    }),
-                )),
-                _ => Ok((
-                    "finished".into(),
-                    TurnReport::Reported(AgentDecision {
-                        loop_complete: true,
-                        outcome: Outcome::Completed,
-                        summary: "finished".into(),
-                        structured_handoff: None,
-                    }),
-                )),
-            }
-        })
+        let result = run_ralph_loop(
+            &format!("task\n\n{STEP_LOOP_GUIDANCE}"),
+            MAX_RALPH_ITERATIONS,
+            |input| {
+                calls.push(input.to_owned());
+                match calls.len() {
+                    1 => Ok((
+                        "partial result".into(),
+                        TurnReport::Reported(AgentDecision {
+                            loop_complete: false,
+                            outcome: Outcome::Completed,
+                            summary: "partial".into(),
+                            structured_handoff: None,
+                        }),
+                    )),
+                    _ => Ok((
+                        "finished".into(),
+                        TurnReport::Reported(AgentDecision {
+                            loop_complete: true,
+                            outcome: Outcome::Completed,
+                            summary: "finished".into(),
+                            structured_handoff: None,
+                        }),
+                    )),
+                }
+            },
+        )
         .unwrap();
         assert_eq!(calls.len(), 2);
-        assert!(calls[0].contains("loop_complete=true only when finished"));
+        assert!(calls[0].contains("your own work, not to the whole task"));
         assert!(calls[1].contains("Previous iteration result:\npartial result"));
         assert_eq!(result.0, "finished");
     }
@@ -1727,6 +1927,81 @@ mod tests {
     }
 
     #[test]
+    fn repeated_open_finding_uses_step_attempt_numbers_and_resets_when_missing() {
+        let config: ProjectConfig =
+            serde_json::from_str(include_str!("../../tests/fixture_config.json")).unwrap();
+        let pipeline = &config.pipelines[0];
+        let mut run: PipelineRun = serde_json::from_value(serde_json::json!({
+            "id":"r", "pipelineId":pipeline.id, "task":"t", "startedAt":"now", "status":"running", "steps":[]
+        })).unwrap();
+        let mut finding_step = pending(&pipeline.steps[0]);
+        finding_step.status = Status::Succeeded;
+        finding_step.outcome = Some(Outcome::Revise);
+        for attempt in [1, 3, 5] {
+            finding_step.attempt = attempt;
+            finding_step.structured_handoff = Some(crate::domain::pipeline::StructuredHandoff {
+                version: 1,
+                summary: format!("Review {attempt}"),
+                findings: vec![crate::domain::pipeline::Finding {
+                    id: "F-17".into(),
+                    status: crate::domain::pipeline::FindingStatus::Open,
+                    description: "Still unresolved".into(),
+                }],
+                verification: vec![],
+                next_action: None,
+            });
+            run.steps.push(finding_step.clone());
+        }
+        for attempt in [2, 4] {
+            run.steps.push({
+                let mut other = finding_step.clone();
+                other.step_id = "other".into();
+                other.attempt = attempt;
+                other
+            });
+        }
+        assert_eq!(
+            repeated_finding(&run, pipeline, 2),
+            Some(("F-17".into(), 3))
+        );
+        run.steps[1]
+            .structured_handoff
+            .as_mut()
+            .unwrap()
+            .findings
+            .clear();
+        assert_eq!(repeated_finding(&run, pipeline, 2), None);
+        run.steps[1].structured_handoff.as_mut().unwrap().findings =
+            vec![crate::domain::pipeline::Finding {
+                id: "F-17".into(),
+                status: crate::domain::pipeline::FindingStatus::Open,
+                description: "Still unresolved".into(),
+            }];
+        run.steps[2]
+            .structured_handoff
+            .as_mut()
+            .unwrap()
+            .findings
+            .clear();
+        assert_eq!(repeated_finding(&run, pipeline, 2), None);
+        run.steps[2].structured_handoff.as_mut().unwrap().findings =
+            vec![crate::domain::pipeline::Finding {
+                id: "F-17".into(),
+                status: crate::domain::pipeline::FindingStatus::Open,
+                description: "Still unresolved".into(),
+            }];
+        reset_review_loop_counts(&mut run);
+        run.steps.push({
+            let mut later = run.steps[2].clone();
+            later.attempt = 7;
+            later.structured_handoff.as_mut().unwrap().findings[0].status =
+                crate::domain::pipeline::FindingStatus::Open;
+            later
+        });
+        assert_eq!(repeated_finding(&run, pipeline, 5), None);
+    }
+
+    #[test]
     fn detects_only_repeated_blockers_after_human_response() {
         let config: ProjectConfig =
             serde_json::from_str(include_str!("../../tests/fixture_config.json")).unwrap();
@@ -1795,6 +2070,11 @@ mod tests {
         agent.status = Status::Succeeded;
         agent.output = Some("unverified agent summary".into());
         run.steps.insert(1, agent);
+        run.review_decisions
+            .push(crate::domain::pipeline::ReviewLoopDecision {
+                sequence: 1,
+                decision: "Review-loop decision: continue".into(),
+            });
         let recovered: PipelineRun =
             serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
         let input = step_input(&recovered, pipeline).unwrap();
@@ -1803,12 +2083,16 @@ mod tests {
         assert!(input.contains("Human step help (attempt 1"));
         assert!(
             input.find("List Pi models like Rig").unwrap()
+                < input.find("Review-loop decision: continue").unwrap()
+        );
+        assert!(
+            input.find("Review-loop decision: continue").unwrap()
                 < input
                     .find("Correction: list only available Pi models")
                     .unwrap()
         );
         assert!(!input.contains("unverified agent summary"));
-        assert_eq!(human_decisions(&recovered, pipeline).len(), 2);
+        assert_eq!(human_decisions(&recovered, pipeline).len(), 3);
     }
 
     #[test]

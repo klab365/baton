@@ -388,6 +388,10 @@ mod tests {
             current_step: None,
             handoff: None,
             pending_actions: vec![],
+            review_pause: None,
+            review_reset: Vec::new(),
+            review_decisions: Vec::new(),
+            decision_sequence: 0,
         };
         repository.create(&run).unwrap();
         let legacy = directory.path().join(".baton/runs/run-events.events.jsonl");
@@ -439,6 +443,10 @@ mod tests {
             current_step: None,
             handoff: None,
             pending_actions: vec![],
+            review_pause: None,
+            review_reset: Vec::new(),
+            review_decisions: Vec::new(),
+            decision_sequence: 0,
         };
         repository.create(&run).unwrap();
         let legacy = directory.path().join(".baton/runs/run-events.events.jsonl");
@@ -475,6 +483,10 @@ mod tests {
             current_step: None,
             handoff: None,
             pending_actions: vec![],
+            review_pause: None,
+            review_reset: Vec::new(),
+            review_decisions: Vec::new(),
+            decision_sequence: 0,
         };
         repository.create(&run).unwrap();
         let legacy = directory.path().join(".baton/runs/run-events.events.jsonl");
@@ -546,6 +558,10 @@ mod tests {
             current_step: None,
             handoff: None,
             pending_actions: vec![],
+            review_pause: None,
+            review_reset: Vec::new(),
+            review_decisions: Vec::new(),
+            decision_sequence: 0,
         };
         repository.create(&cancelled).unwrap();
         let mut stale = cancelled.clone();

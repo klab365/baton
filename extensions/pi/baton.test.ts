@@ -728,10 +728,11 @@ test("formats extension failures as Baton error feedback", async () => {
 	expect(notices[0]).toContain("offline");
 });
 
-test("makes a human handoff prominent with decisions and resume instructions", async () => {
+test("makes a human handoff prominent with decisions, reason, and resume instructions", async () => {
 	const messages: string[] = [];
-	await drive("run-1", async () => human, ui(), (text) => messages.push(text));
+	await drive("run-1", async () => ({ ...human, reviewPause: "Review loop: finding F-17 stayed open for 3 attempts" }), ui(), (text) => messages.push(text));
 	expect(messages[0]).toContain("Waiting for your decision");
+	expect(messages[0]).toContain("Reason: Review loop: finding F-17 stayed open for 3 attempts");
 	expect(messages[0]).toContain("approved, failed, completed");
 	expect(messages[0]).toContain("resume run-1");
 });
