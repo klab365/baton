@@ -2,15 +2,13 @@
 import { invalidate, invalidateAll } from "$app/navigation";
 import { onMount } from "svelte";
 import { dndzone, TRIGGERS } from "svelte-dnd-action";
-import {
-	ArrowRight,
-	CircleCheck,
-	CircleDashed,
-	CircleDot,
-	Clock3,
-	Plus,
-	RotateCcw,
-} from "@lucide/svelte";
+import ArrowRight from "@lucide/svelte/icons/arrow-right";
+import CircleCheck from "@lucide/svelte/icons/circle-check";
+import CircleDashed from "@lucide/svelte/icons/circle-dashed";
+import CircleDot from "@lucide/svelte/icons/circle-dot";
+import Clock3 from "@lucide/svelte/icons/clock-3";
+import Plus from "@lucide/svelte/icons/plus";
+import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
 import Button from "../../components/Button.svelte";
 import PageHeader from "../../components/PageHeader.svelte";
 import StatusMessage from "../../components/StatusMessage.svelte";

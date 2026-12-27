@@ -2,16 +2,14 @@
 import "../app.css";
 import { page } from "$app/state";
 import { invalidateAll } from "$app/navigation";
-import {
-	Activity,
-	Boxes,
-	CheckSquare,
-	GitBranch,
-	History,
-	Settings2,
-	Workflow,
-	Sparkles,
-} from "@lucide/svelte";
+import Activity from "@lucide/svelte/icons/activity";
+import Boxes from "@lucide/svelte/icons/boxes";
+import CheckSquare from "@lucide/svelte/icons/check-square";
+import GitBranch from "@lucide/svelte/icons/git-branch";
+import History from "@lucide/svelte/icons/history";
+import Settings2 from "@lucide/svelte/icons/settings-2";
+import Workflow from "@lucide/svelte/icons/workflow";
+import Sparkles from "@lucide/svelte/icons/sparkles";
 import Button from "../components/Button.svelte";
 import StatusMessage from "../components/StatusMessage.svelte";
 
