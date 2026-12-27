@@ -1,7 +1,6 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import net from "node:net";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -19,20 +18,19 @@ type WorkItem = {
 };
 type Progress = { id: string; status: string };
 type Exec = (args: string[]) => Promise<unknown>;
-let herdrSeq = Date.now() * 1000;
-export function herdrRequest(method: string, params: Record<string, unknown>): void {
-	const socketPath = process.env.HERDR_SOCKET_PATH;
-	const paneId = process.env.HERDR_PANE_ID;
-	if (process.env.HERDR_ENV !== "1" || !socketPath || !paneId) return;
-	const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\${socketPath}` : socketPath;
-	try {
-		const socket = net.createConnection(endpoint);
-		socket.setTimeout(500, () => socket.destroy());
-		socket.on("error", () => {});
-		socket.on("connect", () => socket.end(`${JSON.stringify({ id: `baton:${Date.now()}`, method, params: { pane_id: paneId, ...params } })}\n`));
-	} catch {
-		// Herdr is optional; malformed local IPC configuration must not break Baton.
-	}
+
+type ProgramState = "idle" | "working" | "done" | "error";
+type StatusTerminal = { setProgramStatus?: (status: { state: ProgramState; app: string; message?: string }) => void };
+/** Pi only reports its own agent turns, so report Baton work through Pi's terminal, which handles protocol support. */
+function reportProgramStatus(state: ProgramState, ctx: Pick<ExtensionCommandContext, "ui">): void {
+	let terminal: StatusTerminal | undefined;
+	// A widget factory is the non-blocking way for an extension to reach Pi's TUI.
+	ctx.ui.setWidget?.("baton-status", (tui) => {
+		terminal = tui.terminal as StatusTerminal;
+		return { render: () => [], invalidate: () => {} };
+	});
+	ctx.ui.setWidget?.("baton-status", undefined);
+	terminal?.setProgramStatus?.({ state, app: "pi", message: state === "idle" ? undefined : "Baton" });
 }
 
 type UI = Pick<
@@ -232,7 +230,7 @@ export async function manage(
 	args: string,
 	exec: Exec,
 	ui: UI,
-	show: (text: string, notificationKey?: string) => void,
+	show: (text: string, terminalStatus?: string) => void,
 ): Promise<boolean> {
 	const [command, id, ...extra] = args.trim().split(/\s+/);
 	if (!command) return false;
@@ -255,7 +253,7 @@ export async function manage(
 			id?: string;
 		};
 		if (typeof started.id !== "string" || !started.id) throw new Error("Invalid refined work session");
-		show(`Baton refinement started: ${started.id} (from ${runId})`, `start:${started.id}`);
+		show(`Baton refinement started: ${started.id} (from ${runId})`);
 		await drive(started.id, exec, ui, show);
 		return true;
 	}
@@ -272,7 +270,7 @@ export async function drive(
 	runId: string,
 	exec: Exec,
 	ui: UI,
-	show: (text: string, notificationKey?: string) => void,
+	show: (text: string, terminalStatus?: string) => void,
 ): Promise<void> {
 	try {
 		for (;;) {
@@ -287,7 +285,6 @@ export async function drive(
 				const context = item.lastResult?.output;
 				show(
 					`Baton ${runId} — Waiting for your decision\nStep: ${item.step.name}${item.reviewPause ? `\nReason: ${item.reviewPause}` : ""}\nBlocked on: ${item.allowedOutcomes.join(", ")}\n\nChoose a decision above, enter a response, and confirm to continue. To leave it waiting, cancel; resume later with /baton resume ${runId}.\n\nPrior handoff:`,
-					`human:${runId}:${item.step.id}:${item.attempt}`,
 				);
 				const handoff = context ?? "No prior handoff.";
 				for (let offset = 0; offset < handoff.length; offset += 7000) {
@@ -344,7 +341,7 @@ export async function drive(
 					// Preserve the terminal result if usage inspection is unavailable.
 				}
 				const message = terminalMessage(runId, item.status, record);
-				show(message, `terminal:${runId}:${item.status}`);
+				show(message, item.status);
 				ui.notify(message, item.status === "succeeded" ? "info" : "warning");
 				return;
 			}
@@ -390,7 +387,7 @@ export async function drive(
 					const record = await exec(["status", "--run", runId]) as Record<string, unknown>;
 					if (record.status === "failed" || record.status === "blocked" || record.status === "rejected") {
 						const message = terminalMessage(runId, String(record.status), record);
-						show(message, `terminal:${runId}:${record.status}`);
+						show(message, String(record.status));
 						ui.notify(message, "warning");
 						return;
 					}
@@ -408,7 +405,7 @@ export async function drive(
 				next.lastResult?.attempt === item.attempt
 					? next.lastResult.output
 					: undefined;
-			if (output) show(`Baton ${runId} — RESULT · ${item.step.name}\n\n${output}`, `result:${runId}:${item.step.id}:${item.attempt}`);
+			if (output) show(`Baton ${runId} — RESULT · ${item.step.name}\n\n${output}`);
 		}
 	} finally {
 		ui.setStatus("baton", undefined);
@@ -416,6 +413,11 @@ export async function drive(
 }
 
 export default function baton(pi: ExtensionAPI) {
+	let activeRuns = 0;
+	pi.on("agent_settled", async (_event, ctx) => {
+		// Pi reports its own turn as done after this event; Baton may still be working.
+		setTimeout(() => { if (activeRuns > 0) reportProgramStatus("working", ctx); }, 0);
+	});
 	let activityTimer: ReturnType<typeof setInterval> | undefined;
 	let activityFrame = 0;
 	pi.on("agent_start", async (event, ctx) => {
@@ -423,7 +425,6 @@ export default function baton(pi: ExtensionAPI) {
 		activityFrame = 0;
 		const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 		ctx.ui.setStatus("baton", "⠋ Pi · working");
-		herdrRequest("pane.report_agent", { source: "baton:pi-turn", agent: "pi", state: "working", seq: ++herdrSeq });
 		activityTimer = setInterval(() => {
 			ctx.ui.setStatus("baton", `${frames[++activityFrame % frames.length]} Pi · working`);
 		}, 100);
@@ -432,15 +433,7 @@ export default function baton(pi: ExtensionAPI) {
 		if (activityTimer) clearInterval(activityTimer);
 		activityTimer = undefined;
 		ctx.ui.setStatus("baton", undefined);
-		herdrRequest("pane.report_agent", { source: "baton:pi-turn", agent: "pi", state: "idle", seq: ++herdrSeq });
 	});
-	pi.on("message_end", async (event) => {
-		const message = event.message as { role?: string; stopReason?: string } | undefined;
-		if (message?.role === "assistant" && message.stopReason === "stop") {
-			herdrRequest("notification.show", { title: "Pi", body: "New assistant response" });
-		}
-	});
-	const notified = new Set<string>();
 	pi.registerCommand("baton", {
 		description: "Start, resume or refine a Baton run in this worktree",
 		handler: async (args, ctx) => {
@@ -460,41 +453,58 @@ export default function baton(pi: ExtensionAPI) {
 					throw new Error("Baton returned invalid JSON");
 				}
 			};
-			const show = (text: string, notificationKey?: string) => {
+			let endState: ProgramState = "idle";
+			const show = (text: string, terminalStatus?: string) => {
+				if (terminalStatus) endState = terminalStatus === "succeeded" ? "done" : terminalStatus === "cancelled" ? "idle" : "error";
 				pi.sendMessage({ customType: "baton", content: text, display: true });
-				if (notificationKey && !notified.has(notificationKey)) {
-					notified.add(notificationKey);
-					herdrRequest("notification.show", { title: "Baton", body: "New Baton conversation update" });
-				}
 			};
 			let runId = args.trim();
-			herdrRequest("pane.report_agent", { source: "baton:pi", agent: "pi", state: "working", seq: ++herdrSeq });
+			const tracked = !/^(help|list|inspect)(?:\s|$)/.test(runId);
+			// Pi reports blocked while a dialog is open and its own idle state once it closes.
+			const afterDialog = async <T>(dialog: Promise<T>): Promise<T> => {
+				try { return await dialog; } finally { if (tracked) reportProgramStatus("working", ctx); }
+			};
+			const ui: UI = {
+				select: (...params) => afterDialog(ctx.ui.select(...params)),
+				editor: (...params) => afterDialog(ctx.ui.editor(...params)),
+				confirm: (...params) => afterDialog(ctx.ui.confirm(...params)),
+				notify: (...params) => ctx.ui.notify(...params),
+				setStatus: (...params) => ctx.ui.setStatus(...params),
+			};
+			if (tracked) {
+				activeRuns++;
+				reportProgramStatus("working", ctx);
+			}
 			try {
 				if (/^(help|list|inspect|resume|refine)(?:\s|$)/.test(runId)) {
-					await manage(runId, exec, ctx.ui, show);
+					await manage(runId, exec, ui, show);
 					return;
 				}
 				if (!runId) {
-					const task = await ctx.ui.editor(
+					const task = await ui.editor(
 						"Baton task (include issue requirements and acceptance criteria)",
 						"",
 					);
 					if (!task?.trim()) return;
-					const pipeline = await choosePipeline(exec, ctx.ui);
+					const pipeline = await choosePipeline(exec, ui);
 					if (pipeline === undefined) return;
 					const startArgs = ["start", "--issue", task, "--pipeline", pipeline];
 					const started = (await exec(startArgs)) as Progress;
 					runId = started.id;
-					show(`Baton run started: ${runId}`, `start:${runId}`);
+					show(`Baton run started: ${runId}`);
 				}
-				await drive(runId, exec, ctx.ui, show);
+				await drive(runId, exec, ui, show);
 			} catch (error) {
+				endState = "error";
 				ctx.ui.notify(
 					`Baton${runId ? ` ${runId}` : ""} — ERROR\n${error instanceof Error ? error.message : String(error)}`,
 					"error",
 				);
 			} finally {
-				herdrRequest("pane.report_agent", { source: "baton:pi", agent: "pi", state: "idle", seq: ++herdrSeq });
+				if (tracked) {
+					activeRuns--;
+					reportProgramStatus(activeRuns > 0 || ctx.isIdle?.() === false ? "working" : endState, ctx);
+				}
 			}
 		},
 	});
