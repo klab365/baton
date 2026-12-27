@@ -10,7 +10,7 @@ use baton_core::{
 use std::{fs, io::Write, path::PathBuf};
 
 // Keep the runtime and HTTP representation as strings while storing JSON transcripts
-// structurally. Plain text and legacy string contents remain unchanged.
+// structurally. Plain text contents remain unchanged.
 fn serialize_run(run: &PipelineRun) -> Result<Vec<u8>, serde_json::Error> {
     let mut value = serde_json::to_value(run)?;
     if let Some(trace) = value.get_mut("trace").and_then(|v| v.as_array_mut()) {
@@ -105,7 +105,7 @@ impl FilesystemRunRepository {
                         continue;
                     }
                 };
-                let mut run: PipelineRun = match deserialize_run(&bytes) {
+                let run: PipelineRun = match deserialize_run(&bytes) {
                     Ok(run) => run,
                     Err(_) => {
                         tracing::warn!(path = %path.display(), reason = "invalid run data", "skipping invalid run file");
@@ -115,35 +115,6 @@ impl FilesystemRunRepository {
                 if self.path(&run.id).ok().as_deref() != Some(path.as_path()) {
                     tracing::warn!(path = %path.display(), reason = "run ID does not match file name", "skipping invalid run file");
                     continue;
-                }
-                let legacy = path.with_file_name(format!("{}.events.jsonl", run.id));
-                let contents = match fs::read_to_string(&legacy) {
-                    Ok(contents) => Some(contents),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(error) => {
-                        tracing::warn!(path = %legacy.display(), reason = %error, "skipping unreadable run events file");
-                        None
-                    }
-                };
-                if let Some(contents) = contents {
-                    let events = contents
-                        .lines()
-                        .map(serde_json::from_str::<RunEvent>)
-                        .collect::<Result<Vec<_>, _>>();
-                    match events {
-                        Ok(events) => {
-                            for event in events {
-                                if !run.events.contains(&event) {
-                                    run.events.push(event);
-                                }
-                            }
-                            self.persist(&run, false)?;
-                            fs::remove_file(legacy).map_err(|e| e.to_string())?;
-                        }
-                        Err(_) => {
-                            tracing::warn!(path = %legacy.display(), reason = "invalid event data", "skipping invalid run events file")
-                        }
-                    }
                 }
                 runs.push(run);
             }
@@ -256,26 +227,14 @@ impl RunRepository for FilesystemRunRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
-
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-    impl Write for Capture {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
 
     #[test]
-    fn trace_files_are_structured_and_legacy_contents_remain_readable() {
+    fn trace_files_are_structured_and_plain_text_remains_readable() {
         use baton_core::domain::pipeline::RunTraceEntry;
 
         let directory = tempfile::tempdir().unwrap();
         let repository = FilesystemRunRepository(directory.path().to_path_buf());
-        let legacy = serde_json::json!({
+        let value = serde_json::json!({
             "id": "run-1", "pipelineId": "pipeline", "task": "task",
             "startedAt": "2026-01-01T00:00:00Z", "endedAt": null,
             "durationMs": null, "status": "succeeded", "steps": [],
@@ -284,7 +243,7 @@ mod tests {
                 {"occurredAt": "now", "kind": "text", "content": "not JSON"}
             ]
         });
-        let run = deserialize_run(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let run = deserialize_run(&serde_json::to_vec(&value).unwrap()).unwrap();
         repository.create(&run).unwrap();
         let path = directory.path().join(".baton/runs/run-1.json");
         let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -363,149 +322,6 @@ mod tests {
         );
         assert_eq!(fs::read(orphan).unwrap(), b"orphan");
         assert!(repository.create(&run).is_err());
-    }
-
-    #[test]
-    fn invalid_legacy_events_do_not_hide_run_or_change_file() {
-        let directory = tempfile::tempdir().unwrap();
-        let repository = FilesystemRunRepository(directory.path().to_path_buf());
-        let run = PipelineRun {
-            id: "run-events".into(),
-            task_id: None,
-            worktree: None,
-            setup_error: None,
-            session: None,
-            pipeline_id: "pipeline".into(),
-            task: "task".into(),
-            started_at: "2026-01-01T00:00:00Z".into(),
-            ended_at: None,
-            duration_ms: None,
-            events: vec![],
-            trace: vec![],
-            status: Status::Succeeded,
-            steps: vec![],
-            config_snapshot: None,
-            current_step: None,
-            handoff: None,
-            pending_actions: vec![],
-            review_pause: None,
-            review_reset: Vec::new(),
-            review_decisions: Vec::new(),
-            decision_sequence: 0,
-        };
-        repository.create(&run).unwrap();
-        let legacy = directory.path().join(".baton/runs/run-events.events.jsonl");
-        let marker = b"PRIVATE_EVENT_CONTENT_MARKER";
-        let bytes = [marker.as_slice(), b"\n"].concat();
-        fs::write(&legacy, &bytes).unwrap();
-        let output = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer({
-                let output = output.clone();
-                move || Capture(output.clone())
-            })
-            .finish();
-
-        let listed = tracing::subscriber::with_default(subscriber, || repository.list()).unwrap();
-
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, run.id);
-        assert_eq!(fs::read(legacy).unwrap(), bytes);
-        let warning = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-        assert!(warning.contains("run-events.events.jsonl"), "{warning}");
-        assert!(
-            !warning.contains(std::str::from_utf8(marker).unwrap()),
-            "{warning}"
-        );
-    }
-
-    #[test]
-    fn unreadable_utf8_legacy_events_do_not_hide_run_or_change_file() {
-        let directory = tempfile::tempdir().unwrap();
-        let repository = FilesystemRunRepository(directory.path().to_path_buf());
-        let run = PipelineRun {
-            id: "run-events".into(),
-            task_id: None,
-            worktree: None,
-            setup_error: None,
-            session: None,
-            pipeline_id: "pipeline".into(),
-            task: "task".into(),
-            started_at: "2026-01-01T00:00:00Z".into(),
-            ended_at: None,
-            duration_ms: None,
-            events: vec![],
-            trace: vec![],
-            status: Status::Succeeded,
-            steps: vec![],
-            config_snapshot: None,
-            current_step: None,
-            handoff: None,
-            pending_actions: vec![],
-            review_pause: None,
-            review_reset: Vec::new(),
-            review_decisions: Vec::new(),
-            decision_sequence: 0,
-        };
-        repository.create(&run).unwrap();
-        let legacy = directory.path().join(".baton/runs/run-events.events.jsonl");
-        let bytes = [0xff, 0xfe];
-        fs::write(&legacy, bytes).unwrap();
-
-        let listed = repository.list().unwrap();
-
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, run.id);
-        assert_eq!(fs::read(legacy).unwrap(), bytes);
-    }
-
-    #[test]
-    fn valid_legacy_events_are_imported_and_removed() {
-        let directory = tempfile::tempdir().unwrap();
-        let repository = FilesystemRunRepository(directory.path().to_path_buf());
-        let run = PipelineRun {
-            id: "run-events".into(),
-            task_id: None,
-            worktree: None,
-            setup_error: None,
-            session: None,
-            pipeline_id: "pipeline".into(),
-            task: "task".into(),
-            started_at: "2026-01-01T00:00:00Z".into(),
-            ended_at: None,
-            duration_ms: None,
-            events: vec![],
-            trace: vec![],
-            status: Status::Succeeded,
-            steps: vec![],
-            config_snapshot: None,
-            current_step: None,
-            handoff: None,
-            pending_actions: vec![],
-            review_pause: None,
-            review_reset: Vec::new(),
-            review_decisions: Vec::new(),
-            decision_sequence: 0,
-        };
-        repository.create(&run).unwrap();
-        let legacy = directory.path().join(".baton/runs/run-events.events.jsonl");
-        let event = RunEvent {
-            run_id: run.id.clone(),
-            status: Status::Succeeded,
-            occurred_at: "2026-01-01T00:00:01Z".into(),
-            message: Some("done".into()),
-        };
-        fs::write(
-            &legacy,
-            format!("{}\n", serde_json::to_string(&event).unwrap()),
-        )
-        .unwrap();
-
-        let listed = repository.list().unwrap();
-
-        assert_eq!(listed[0].events, vec![event]);
-        assert!(!legacy.exists());
     }
 
     #[test]

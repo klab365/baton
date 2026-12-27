@@ -3,20 +3,18 @@
   "agents": [
     {
       "id": "writer",
-      "systemPrompt": "Write clearly",
-      "provider": "rig",
+      "instructions": "Write clearly",
+      "provider": "pi",
       "model": "openai/gpt-4.1",
-      "credentialId": null,
       "skillIds": [
 
       ]
     },
     {
       "id": "reviewer",
-      "systemPrompt": "Review carefully",
-      "provider": "rig",
+      "instructions": "Review carefully",
+      "provider": "pi",
       "model": "openai/gpt-4.1",
-      "credentialId": null,
       "skillIds": [
 
       ]
@@ -25,7 +23,6 @@
   "pipelines": [
     {
       "id": "draft",
-      "name": "Draft and review",
       "steps": [
         {
           "id": "write",

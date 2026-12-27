@@ -84,7 +84,7 @@ A transition is an exact outcome-to-destination mapping:
 
 After an agent's final `report_outcome`, Baton selects the edge whose `outcome` exactly matches the report. `to` names an existing step, or `null` ends the run. Each agent step can report only outcomes configured for that step. The reviewer's generic `revise` route returns to build; the builder handles its own unfinished work inside its Ralph loop before reporting `completed`.
 
-Every step must have at least one explicit transition. A transition with `to: null` explicitly ends the run. A configured terminal outcome generally succeeds, while `failed` and `blocked` end in failure. Baton rejects missing/empty transition lists when loading new project configuration; historical snapshots receive compatibility transitions when read.
+Every step must have at least one explicit transition. A transition with `to: null` explicitly ends the run. A configured terminal outcome generally succeeds, while `failed` and `blocked` end in failure. Baton rejects missing/empty transition lists when loading project configuration.
 
 ## Other step types
 

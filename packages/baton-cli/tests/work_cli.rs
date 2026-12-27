@@ -291,7 +291,7 @@ printf 'FINAL ANSWER'
         &f.path,
         &json!({
             "schemaVersion": 7,
-            "agents": [{"id":"worker", "systemPrompt":"Implement", "provider":"pi", "skillIds":[], "allowedTools":["report_outcome"]}],
+            "agents": [{"id":"worker", "instructions":"Implement", "provider":"pi", "skillIds":[], "allowedTools":[]}],
             "pipelines": [{"id":"factory", "steps":[{"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "transitions":[{"outcome":"completed", "to":"review"}]}, {"id":"review", "name":"Review", "type":"agent", "agentId":"worker", "transitions":[{"outcome":"completed", "to":null}]}]}]
         }),
     );
@@ -341,7 +341,7 @@ fn agent_timeout_fails_and_persists_without_retrying() {
         &f.path,
         &json!({
             "schemaVersion": 7,
-            "agents": [{"id":"worker", "systemPrompt":"Implement", "provider":"pi", "skillIds":[]}],
+            "agents": [{"id":"worker", "instructions":"Implement", "provider":"pi", "skillIds":[]}],
             "pipelines": [{"id":"factory", "steps":[
                 {"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "timeoutSeconds":1, "transitions":[{"outcome":"completed", "to":null}]}
             ]}]
@@ -426,7 +426,7 @@ printf '{"loop_complete":true,"outcome":"completed","summary":"Done","structured
         &f.path,
         &json!({
             "schemaVersion": 7,
-            "agents": [{"id":"worker", "systemPrompt":"Implement", "provider":"pi", "skillIds":[]}],
+            "agents": [{"id":"worker", "instructions":"Implement", "provider":"pi", "skillIds":[]}],
             "pipelines": [{"id":"factory", "steps":[
                 {"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "maxAttempts":1, "transitions":[{"outcome":"completed", "to":"check"}]},
                 {"id":"check", "name":"Check", "type":"shell", "command":"true", "transitions":[{"outcome":"completed", "to":null}]}
@@ -509,7 +509,7 @@ printf '{{"loop_complete":false,"outcome":"revise","summary":"Needs work","struc
         &f.path,
         &json!({
             "schemaVersion": 7,
-            "agents": [{"id":"worker", "systemPrompt":"Review", "provider":"pi", "skillIds":[]}],
+            "agents": [{"id":"worker", "instructions":"Review", "provider":"pi", "skillIds":[]}],
             "pipelines": [{"id":"factory", "steps":[
                 {"id":"review", "name":"Review", "type":"agent", "agentId":"worker", "transitions":[{"outcome":"completed", "to":null}, {"outcome":"revise", "to":"build"}]},
                 {"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "transitions":[{"outcome":"completed", "to":null}]}
@@ -577,7 +577,7 @@ printf 'completed'
         &f.path,
         &json!({
             "schemaVersion": 7,
-            "agents": [{"id":"worker", "systemPrompt":"Implement", "provider":"pi", "skillIds":[], "allowedTools":["report_outcome"]}],
+            "agents": [{"id":"worker", "instructions":"Implement", "provider":"pi", "skillIds":[], "allowedTools":[]}],
             "pipelines": [{"id":"factory", "steps":[{"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "transitions":[{"outcome":"completed", "to":null}]}]}]
         }),
     );
@@ -610,7 +610,7 @@ printf 'completed'
         &f.path,
         &json!({
             "schemaVersion": 7,
-            "agents": [{"id":"worker", "systemPrompt":"Updated instructions", "provider":"pi", "skillIds":[], "allowedTools":["report_outcome"]}],
+            "agents": [{"id":"worker", "instructions":"Updated instructions", "provider":"pi", "skillIds":[], "allowedTools":[]}],
             "pipelines": [{"id":"factory", "steps":[{"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "transitions":[{"outcome":"completed", "to":null}]}]}]
         }),
     );
@@ -714,7 +714,7 @@ exit 1
         &f.path,
         &json!({
             "schemaVersion":7,
-            "agents":[{"id":"worker","systemPrompt":"Implement","provider":"pi","skillIds":[],"allowedTools":["report_outcome"]}],
+            "agents":[{"id":"worker","instructions":"Implement","provider":"pi","skillIds":[],"allowedTools":[]}],
             "pipelines":[{"id":"factory","steps":[{"id":"build","name":"Build","type":"agent","agentId":"worker","transitions":[{"outcome":"completed","to":null}]}]}]
         }),
     );
@@ -903,7 +903,7 @@ fn cli_execute_runs_runtime_and_saves_result_across_processes() {
         &f.path,
         &json!({
             "schemaVersion": 7,
-            "agents": [{"id":"worker", "systemPrompt":"Implement", "provider":"fake", "skillIds":[]}],
+            "agents": [{"id":"worker", "instructions":"Implement", "provider":"fake", "skillIds":[]}],
             "pipelines": [{"id":"factory", "steps":[{"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "includeTask":true, "transitions":[{"outcome":"completed", "to":null}]}]}]
         }),
     );
@@ -922,29 +922,6 @@ fn cli_execute_runs_runtime_and_saves_result_across_processes() {
         fs::read_to_string(f.path.join("uncommitted")).unwrap(),
         "preserve"
     );
-}
-
-#[test]
-fn cli_rejects_execution_of_a_legacy_rig_agent() {
-    let f = Fixture::new();
-    common::write_config(
-        &f.path,
-        &json!({
-            "schemaVersion": 7,
-            "agents": [{"id":"worker", "instructions":"Implement", "provider":"rig", "skillIds":[]}],
-            "pipelines": [{"id":"factory", "steps":[{"id":"build", "name":"Build", "type":"agent", "agentId":"worker", "transitions":[{"outcome":"completed","to":null}]}]}]
-        }),
-    );
-    let start = f.value(&[
-        "start",
-        "--issue",
-        "Implement feature",
-        "--pipeline",
-        "factory",
-    ]);
-    let result = f.work(&["execute", "--run", start["id"].as_str().unwrap()]);
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("Rig execution was removed"));
 }
 
 #[test]

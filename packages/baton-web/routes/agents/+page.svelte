@@ -52,9 +52,7 @@ function open(agent?: Agent) {
 	draft = agent
 		? {
 				...structuredClone(agent),
-				allowedTools: (agent.allowedTools ?? [...tools]).filter(
-					(tool) => tool !== "report_outcome",
-				),
+				allowedTools: agent.allowedTools ?? [...tools],
 				model: agent.model ?? null,
 			}
 		: {
@@ -62,7 +60,6 @@ function open(agent?: Agent) {
 				instructions: "",
 				provider: "pi",
 				model: null,
-				credentialId: null,
 				skillIds: [],
 				allowedTools: [],
 			};
@@ -75,7 +72,6 @@ function open(agent?: Agent) {
 function selectRuntime(provider: Agent["provider"]) {
 	if (!draft || draft.provider === provider) return;
 	draft.provider = provider;
-	draft.credentialId = null;
 	draft.model = null;
 	if (provider === "pi") void loadPiModels();
 }
@@ -153,16 +149,14 @@ async function save(remove = false) {
 		</aside>
 		<section class="agent-editor">
 			{#if !draft}
-				<EmptyState title="Select or create an agent" description="Agents hold instructions, provider credentials, model and skills." />
+				<EmptyState title="Select or create an agent" description="Agents hold instructions, a runtime, model and skills." />
 			{:else}
 				<form onsubmit={(event) => { event.preventDefault(); if (draft?.provider === "pi") draft.model = draft.model?.trim() || null; save(); }}>
 					<div class="editor-header"><div><span class="eyebrow">{editing ? "Editing agent" : "New agent"}</span>{#if !editing}<h2>{draft.id || "Untitled agent"}</h2>{/if}</div><div><Button variant="secondary" disabled={busy} onclick={() => { draft = null; error = ""; }}>Cancel</Button> <Button type="submit" loading={busy}>Save agent</Button></div></div>
 					<section class="form-section" aria-labelledby="agent-runtime-heading"><header><span class="eyebrow">Runtime</span><h3 id="agent-runtime-heading">Identity and model</h3></header><div class="form-grid">
 						<div class="agent-id-field"><Field label="Agent ID" for="agent-id" required hint="IDs cannot be changed after creation.">{#snippet children({ describedBy })}<input id="agent-id" bind:value={draft!.id} required disabled={busy || editing} aria-describedby={describedBy} />{/snippet}</Field></div>
-						<Field label="Runtime" for="agent-provider" required hint="Pi uses its local CLI authentication and does not use a Baton credential.">{#snippet children({ describedBy })}<ResourceSelect id="agent-provider" value={draft!.provider} items={[{ id: "pi", name: "Pi CLI" }, { id: "fake", name: "Fake" }]} placeholder="Select runtime" label="Agent runtime" {describedBy} disabled={busy} onValueChange={(provider) => selectRuntime(provider as Agent["provider"])} />{/snippet}</Field>
-					{#if draft.provider === "rig"}
-						<p class="status-error">Rig is no longer supported. Select Pi CLI to migrate this agent.</p>
-					{:else if draft.provider === "pi"}
+						<Field label="Runtime" for="agent-provider" required hint="Pi uses its local CLI authentication.">{#snippet children({ describedBy })}<ResourceSelect id="agent-provider" value={draft!.provider} items={[{ id: "pi", name: "Pi CLI" }, { id: "fake", name: "Fake" }]} placeholder="Select runtime" label="Agent runtime" {describedBy} disabled={busy} onValueChange={(provider) => selectRuntime(provider as Agent["provider"])} />{/snippet}</Field>
+					{#if draft.provider === "pi"}
 						<Field label="Pi model" for="pi-model" hint="Models come from the local Pi CLI. Pi default uses its configured model.">
 							{#snippet children({ describedBy })}
 								{#if piModelsError}

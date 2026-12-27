@@ -208,7 +208,6 @@ mod tests {
                     instructions: String::new(),
                     runtime_kind: Default::default(),
                     model: None,
-                    credential_id: None,
                     skill_ids: vec!["style".into()],
                     allowed_tools: None,
                     thinking_level: None

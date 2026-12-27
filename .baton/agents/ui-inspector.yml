@@ -11,7 +11,6 @@ instructions: |2
   - Do not commit or publish changes.
 provider: pi
 model: ollama-cloud/deepseek-v4-pro:0813
-credentialId: null
 skillIds:
 - ponytail
 - browser-testing

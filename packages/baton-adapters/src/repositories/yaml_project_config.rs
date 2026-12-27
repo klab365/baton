@@ -36,12 +36,6 @@ fn read_files(root: &Path) -> Result<Option<BTreeMap<String, String>>, String> {
     let metadata_contents = match fs::read_to_string(&metadata) {
         Ok(contents) => contents,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if baton.join("config.json").exists() {
-                return Err(
-                    "Legacy .baton/config.json is not supported; migrate it before continuing"
-                        .into(),
-                );
-            }
             for directory in ["agents", "pipelines"] {
                 match fs::read_dir(baton.join(directory)) {
                     Ok(entries) => {
@@ -485,7 +479,6 @@ mod tests {
             instructions: "hello".into(),
             runtime_kind: Default::default(),
             model: None,
-            credential_id: None,
             skill_ids: vec![],
             allowed_tools: None,
             thinking_level: None,
@@ -531,7 +524,6 @@ mod tests {
                 instructions: instructions.into(),
                 runtime_kind: Default::default(),
                 model: None,
-                credential_id: None,
                 skill_ids: vec![],
                 allowed_tools: None,
                 thinking_level: None,
@@ -549,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_model_round_trips_and_rejects_legacy_fields() {
+    fn compact_model_round_trips_and_rejects_unknown_fields() {
         let mut config = ProjectConfig::CURRENT;
         config.agents.push(Agent {
             id: "test".into(),
@@ -559,14 +551,13 @@ mod tests {
                 provider: "openai".into(),
                 model: "family/model".into(),
             }),
-            credential_id: None,
             skill_ids: vec![],
             allowed_tools: None,
             thinking_level: None,
         });
         let mut files = encode(&config).unwrap();
         assert!(files["agents/test.yml"].contains("model: openai/family/model"));
-        assert!(files["agents/test.yml"].contains("provider: rig"));
+        assert!(files["agents/test.yml"].contains("provider: pi"));
         assert!(!files["agents/test.yml"].contains("runtimeKind"));
         assert_eq!(decode(&files).unwrap(), config);
         let agent = files.get_mut("agents/test.yml").unwrap();
@@ -577,7 +568,7 @@ mod tests {
         assert!(decode(&files).is_err());
         files = encode(&config).unwrap();
         let agent = files.get_mut("agents/test.yml").unwrap();
-        *agent = agent.replace("provider: rig", "runtimeKind: rig");
+        *agent = agent.replace("provider: pi", "runtimeKind: pi");
         assert!(decode(&files).is_err());
         files = encode(&config).unwrap();
         let agent = files.get_mut("agents/test.yml").unwrap();
@@ -602,7 +593,6 @@ mod tests {
                 provider: "instructions: hello".into(),
                 model: "model".into(),
             }),
-            credential_id: None,
             skill_ids: vec![],
             allowed_tools: None,
             thinking_level: None,
@@ -622,7 +612,6 @@ mod tests {
             instructions: "hello".into(),
             runtime_kind: Default::default(),
             model: None,
-            credential_id: None,
             skill_ids: vec![],
             allowed_tools: None,
             thinking_level: None,

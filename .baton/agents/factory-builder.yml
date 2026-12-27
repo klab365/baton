@@ -23,7 +23,6 @@ instructions: |2
   - Do not commit or publish changes, or change linked issues.
 provider: pi
 model: openai-codex/gpt-6-luna
-credentialId: null
 skillIds:
 - ponytail
 - tdd

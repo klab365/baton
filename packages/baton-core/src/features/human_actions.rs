@@ -89,16 +89,7 @@ pub fn prepare_human_resume(
         .iter()
         .find(|pipeline| pipeline.id == run.pipeline_id)
         .ok_or("Unknown pipeline")?;
-    let has_waiting_attempt = run
-        .steps
-        .iter()
-        .any(|attempt| attempt.status == Status::WaitingHuman);
-    let loop_pause =
-        run.review_pause.is_some() || (run.status == Status::WaitingHuman && !has_waiting_attempt);
-    if loop_pause {
-        if run.review_pause.is_none() {
-            run.review_pause = Some("Legacy review-loop pause".into());
-        }
+    if run.review_pause.is_some() {
         if !matches!(outcome, Outcome::Responded | Outcome::Completed) {
             return Err("Expected a response to continue the paused run".into());
         }
@@ -160,7 +151,7 @@ pub fn prepare_human_resume(
         if matches.len() > 1 {
             return Err("Ambiguous configured transition for human action".into());
         }
-        // Use the configured spelling so legacy snapshots and clients route identically.
+        // Use the configured spelling so equivalent responses route identically.
         matches[0].outcome.clone()
     };
     let workspace = run.worktree.as_ref().ok_or("Missing isolated worktree")?;

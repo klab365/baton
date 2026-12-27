@@ -91,75 +91,65 @@ for (const status of ["running", "succeeded"]) {
 	});
 }
 
-for (const { label, legacy, reason } of [
-	{
-		label: "a stored loop pause",
-		legacy: false,
-		reason: "Review loop: step review kept finding F-1 open for 3 attempts",
-	},
-	{
-		label: "a loop pause from an older version",
-		legacy: true,
-		reason:
-			"Possible unproductive loop: step review reported the same unresolved outcome and summary 3 times (threshold 3). Review the attempts and worktree, then respond to continue or cancel.",
-	},
-]) {
-	test(`explains ${label} and sends human guidance`, async ({ page }) => {
-		const run = {
-			id: "run-loop",
-			pipelineId: "factory",
-			task: "Example",
-			startedAt: "2026-01-01T00:00:00Z",
-			status: "waitingHuman",
-			currentStep: "build",
-			events: [
-				{
-					message: legacy ? reason : "Step review completed",
-					occurredAt: "2026-01-01T00:00:01Z",
-				},
-			],
-			reviewPause: legacy ? undefined : reason,
-			steps: [
-				{
-					stepId: "review",
-					agentId: "reviewer",
-					attempt: 3,
-					status: "succeeded",
-					outcome: "revise",
-					output: "Missing test",
-				},
-			],
-			trace: [],
-			pendingActions: ["completed"],
-			configSnapshot: null,
-		};
-		let response = "";
-		await page.route("**/api/**", (route) => {
-			const path = new URL(route.request().url()).pathname;
-			if (path.endsWith("/events")) return route.abort();
-			if (path.endsWith("/actions")) {
-				response = route.request().postDataJSON().response;
-				return route.fulfill({ json: run });
-			}
-			if (path === "/api/runs/run-loop") return route.fulfill({ json: run });
-			return route.fulfill({
-				json: { status: "ready", name: "Test", config: { pipelines: [] } },
-			});
+test("explains a stored loop pause and sends human guidance", async ({
+	page,
+}) => {
+	const reason =
+		"Review loop: step review kept finding F-1 open for 3 attempts";
+	const run = {
+		id: "run-loop",
+		pipelineId: "factory",
+		task: "Example",
+		startedAt: "2026-01-01T00:00:00Z",
+		status: "waitingHuman",
+		currentStep: "build",
+		events: [
+			{
+				message: "Step review completed",
+				occurredAt: "2026-01-01T00:00:01Z",
+			},
+		],
+		reviewPause: reason,
+		steps: [
+			{
+				stepId: "review",
+				agentId: "reviewer",
+				attempt: 3,
+				status: "succeeded",
+				outcome: "revise",
+				output: "Missing test",
+			},
+		],
+		trace: [],
+		pendingActions: ["completed"],
+		configSnapshot: null,
+	};
+	let response = "";
+	await page.route("**/api/**", (route) => {
+		const path = new URL(route.request().url()).pathname;
+		if (path.endsWith("/events")) return route.abort();
+		if (path.endsWith("/actions")) {
+			response = route.request().postDataJSON().response;
+			return route.fulfill({ json: run });
+		}
+		if (path === "/api/runs/run-loop") return route.fulfill({ json: run });
+		return route.fulfill({
+			json: { status: "ready", name: "Test", config: { pipelines: [] } },
 		});
-		await page.goto("/runs/run-loop");
-		await expect(page.getByText(reason, { exact: true })).toBeVisible({
-			timeout: 15000,
-		});
-		await expect(
-			page.getByText("Latest progress or blocker (review): Missing test"),
-		).toBeVisible();
-		await page
-			.getByLabel("Your response (optional)")
-			.fill("Add the missing test");
-		await page.getByRole("button", { name: "Send response" }).click();
-		await expect.poll(() => response).toBe("Add the missing test");
 	});
-}
+	await page.goto("/runs/run-loop");
+	await expect(page.getByText(reason, { exact: true })).toBeVisible({
+		timeout: 15000,
+	});
+	await expect(
+		page.getByText("Latest progress or blocker (review): Missing test"),
+	).toBeVisible();
+	await page
+		.getByLabel("Your response (optional)")
+		.fill("Add the missing test");
+	await page.getByRole("button", { name: "Send response" }).click();
+	await expect.poll(() => response).toBe("Add the missing test");
+});
 
 test("shows the persisted pipeline exhaustion reason", async ({ page }) => {
 	const reason = "Pipeline exhausted maxAttempts limit of 50";

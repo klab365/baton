@@ -61,20 +61,12 @@ impl AgentRuntimeFactory for ConfiguredRuntimeFactory {
         pipeline_id: &str,
     ) -> Result<Box<dyn AgentRuntime>, String> {
         config.validate()?;
-        let pipeline = config
+        if !config
             .pipelines
             .iter()
-            .find(|pipeline| pipeline.id == pipeline_id)
-            .ok_or("Selected pipeline does not exist")?;
-        for step in &pipeline.steps {
-            if let Some(agent) = config
-                .agents
-                .iter()
-                .find(|agent| agent.id == step.agent_id())
-                && agent.runtime_kind == RuntimeKind::Rig
-            {
-                return Err(removed_runtime(agent));
-            }
+            .any(|pipeline| pipeline.id == pipeline_id)
+        {
+            return Err("Selected pipeline does not exist".into());
         }
         let skills =
             crate::skills::FilesystemSkillRepository::new(self.project_dir.clone()).list()?;
@@ -83,13 +75,6 @@ impl AgentRuntimeFactory for ConfiguredRuntimeFactory {
             skills,
         )))
     }
-}
-
-fn removed_runtime(agent: &Agent) -> String {
-    format!(
-        "Rig execution was removed. Change agent {:?} to Pi CLI before running it",
-        agent.id
-    )
 }
 
 impl AgentRuntime for ConfiguredRuntime {
@@ -101,9 +86,6 @@ impl AgentRuntime for ConfiguredRuntime {
     ) -> Result<TurnResult, RuntimeError> {
         if cancelled() {
             return Err(RuntimeError::Cancelled);
-        }
-        if request.agent.runtime_kind == RuntimeKind::Rig {
-            return Err(RuntimeError::Failed(removed_runtime(request.agent)));
         }
         let agent = baton_core::features::skills::resolve(request.agent, &self.skills)
             .map_err(RuntimeError::Failed)?;
@@ -253,31 +235,25 @@ mod tests {
     #[test]
     fn configured_thinking_level_is_rejected_before_runtime_dispatch() {
         use std::os::unix::fs::PermissionsExt;
-        for runtime_kind in [RuntimeKind::Rig, RuntimeKind::Fake] {
-            let root = tempfile::tempdir().unwrap();
-            let mut runtime = ConfiguredRuntime::new(root.path().into(), vec![]);
-            let marker = root.path().join("was-run");
-            let pi_command = root.path().join("must-not-run");
-            std::fs::write(
-                &pi_command,
-                format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-            )
-            .unwrap();
-            std::fs::set_permissions(&pi_command, std::fs::Permissions::from_mode(0o755)).unwrap();
-            runtime.pi_command = pi_command.clone().into();
-            let agent: Agent = serde_json::from_value(serde_json::json!({
-                "id":"agent", "instructions":"role", "provider": runtime_kind,
-                "skillIds":[], "thinkingLevel":"high"
-            }))
-            .unwrap();
-            let error = turn(&mut runtime, root.path(), &agent, "prompt", &[]).unwrap_err();
-            let expected = match runtime_kind {
-                RuntimeKind::Rig => "Rig execution was removed",
-                _ => "thinkingLevel is not supported",
-            };
-            assert!(error.contains(expected), "{error}");
-            assert!(!marker.exists());
-        }
+        let root = tempfile::tempdir().unwrap();
+        let mut runtime = ConfiguredRuntime::new(root.path().into(), vec![]);
+        let marker = root.path().join("was-run");
+        let pi_command = root.path().join("must-not-run");
+        std::fs::write(
+            &pi_command,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pi_command, std::fs::Permissions::from_mode(0o755)).unwrap();
+        runtime.pi_command = pi_command.clone().into();
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "id":"agent", "instructions":"role", "provider":"fake",
+            "skillIds":[], "thinkingLevel":"high"
+        }))
+        .unwrap();
+        let error = turn(&mut runtime, root.path(), &agent, "prompt", &[]).unwrap_err();
+        assert!(error.contains("thinkingLevel is not supported"), "{error}");
+        assert!(!marker.exists());
     }
 
     #[cfg(unix)]
@@ -430,7 +406,7 @@ printf 'done'
         std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut runtime = ConfiguredRuntime::new(root.path().join("vault"), vec![]);
         runtime.pi_command = pi.clone().into();
-        let agent: Agent = serde_json::from_value(serde_json::json!({"id":"pi", "instructions":"role", "provider":"pi", "model":"openai/gpt-4.1", "credentialId":null, "skillIds":[], "allowedTools":["read", "shell", "report_outcome"], "thinkingLevel":"high"})).unwrap();
+        let agent: Agent = serde_json::from_value(serde_json::json!({"id":"pi", "instructions":"role", "provider":"pi", "model":"openai/gpt-4.1", "skillIds":[], "allowedTools":["read", "shell", "report_outcome"], "thinkingLevel":"high"})).unwrap();
         let large_prompt = format!("- {}", "x".repeat(256 * 1024));
         let result = output(&mut runtime, root.path(), &agent, &large_prompt);
         assert_eq!(result.unwrap(), "done");
@@ -1114,24 +1090,5 @@ exit 0
         let agent: Agent = serde_json::from_value(serde_json::json!({"id":"pi", "instructions":"role", "provider":"pi", "skillIds":[], "allowedTools":["unsupported"]})).unwrap();
         let error = turn(&mut runtime, root.path(), &agent, "task", &[]).unwrap_err();
         assert!(error.contains("does not support"));
-    }
-
-    #[test]
-    fn pipeline_runtime_rejects_legacy_rig_before_execution() {
-        let root = tempfile::tempdir().unwrap();
-        let factory = ConfiguredRuntimeFactory {
-            project_dir: root.path().into(),
-            auth_root: root.path().join("vault"),
-        };
-        let config = baton_core::domain::project::parse_config(r#"{
-            "schemaVersion": 7,
-            "agents": [{"id":"agent","systemPrompt":"test","credentialId":"selected","skillIds":[]}],
-            "pipelines": [{"id":"pipeline","steps":[{"id":"step","name":"Step","type":"agent","agentId":"agent","transitions":[{"outcome":"completed","to":null}]}]}]
-        }"#).unwrap();
-        let error = factory.create(&config, "pipeline").err().unwrap();
-        assert!(
-            error.contains("Change agent \"agent\" to Pi CLI"),
-            "{error}"
-        );
     }
 }
