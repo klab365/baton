@@ -148,6 +148,10 @@ fn bootstrap_project(project: &std::path::Path) -> anyhow::Result<bool> {
     let probe = git(&["rev-parse", "--is-inside-work-tree"])?;
     let new_repo = !probe.status.success();
     if new_repo {
+        println!(
+            "No Git repository found; initializing one in {}",
+            project.display()
+        );
         let output = git(&["init"])?;
         anyhow::ensure!(
             output.status.success(),
@@ -172,13 +176,14 @@ fn bootstrap_project(project: &std::path::Path) -> anyhow::Result<bool> {
         .map_err(anyhow::Error::msg)?;
     if new_repo {
         for args in [
-            &["add", "--", ".baton/project.yml"][..],
+            &["add", "--", ".baton/project.yml", ".baton/.gitignore"][..],
             &[
                 "commit",
                 "-m",
                 "Initialize Baton configuration",
                 "--",
                 ".baton/project.yml",
+                ".baton/.gitignore",
             ][..],
         ] {
             let output = git(args)?;
@@ -575,6 +580,13 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, config);
+        let output = std::process::Command::new("git")
+            .current_dir(&project.0)
+            .args(["show", "HEAD:.baton/.gitignore"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, BATON_GITIGNORE.as_bytes());
     }
 
     #[test]
