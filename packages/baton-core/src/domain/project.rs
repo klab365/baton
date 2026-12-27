@@ -114,6 +114,8 @@ pub enum PipelineStepKind {
         prompt: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         include_task: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_seconds: Option<u32>,
     },
     Human,
     Shell {
@@ -141,6 +143,8 @@ impl<'de> Deserialize<'de> for PipelineStep {
                 prompt: String,
                 #[serde(default)]
                 include_task: Option<bool>,
+                #[serde(default)]
+                timeout_seconds: Option<u32>,
                 #[serde(default)]
                 transitions: Vec<Transition>,
                 #[serde(default)]
@@ -173,6 +177,7 @@ impl<'de> Deserialize<'de> for PipelineStep {
                 agent_id,
                 prompt,
                 include_task,
+                timeout_seconds,
                 transitions,
                 max_attempts,
             } => Self {
@@ -183,6 +188,7 @@ impl<'de> Deserialize<'de> for PipelineStep {
                     agent_id,
                     prompt,
                     include_task,
+                    timeout_seconds,
                 },
                 transitions,
             },
@@ -243,8 +249,11 @@ impl PipelineStep {
         match self.kind {
             PipelineStepKind::Shell {
                 timeout_seconds, ..
+            }
+            | PipelineStepKind::Agent {
+                timeout_seconds, ..
             } => timeout_seconds,
-            _ => None,
+            PipelineStepKind::Human => None,
         }
     }
 }
@@ -383,8 +392,17 @@ impl ProjectConfig {
                         }
                     }
                     PipelineStepKind::Human => {}
-                    PipelineStepKind::Agent { agent_id, .. } => {
+                    PipelineStepKind::Agent {
+                        agent_id,
+                        timeout_seconds,
+                        ..
+                    } => {
                         reference(&format!("{step_path}.agentId"), agent_id, &agents)?;
+                        if timeout_seconds.is_some_and(|timeout| !(1..=86400).contains(&timeout)) {
+                            return Err(format!(
+                                "{step_path}: timeoutSeconds must be between 1 and 86400"
+                            ));
+                        }
                     }
                 }
                 let mut outcomes = Vec::new();
@@ -858,11 +876,12 @@ mod project_identity_tests {
         use super::{PipelineStep, PipelineStepKind};
         for (json, kind) in [
             (
-                r#"{"id":"a","name":"Agent","type":"agent","agentId":"worker"}"#,
+                r#"{"id":"a","name":"Agent","type":"agent","agentId":"worker","timeoutSeconds":30}"#,
                 PipelineStepKind::Agent {
                     agent_id: "worker".into(),
                     prompt: String::new(),
                     include_task: None,
+                    timeout_seconds: Some(30),
                 },
             ),
             (
@@ -967,11 +986,33 @@ mod project_identity_tests {
     }
 
     #[test]
-    fn shell_timeout_must_be_in_range_and_only_on_shell_steps() {
+    fn shell_and_agent_timeouts_must_be_in_range() {
         let mut config: super::ProjectConfig =
             serde_json::from_str(include_str!("../../tests/fixture_config.json")).unwrap();
-        let step = &mut config.pipelines[0].steps[0];
-        step.kind = super::PipelineStepKind::Shell {
+        config.pipelines[0].steps[0].kind = super::PipelineStepKind::Agent {
+            agent_id: config.agents[0].id.clone(),
+            prompt: String::new(),
+            include_task: None,
+            timeout_seconds: Some(1),
+        };
+        assert!(config.validate().is_ok());
+        config.pipelines[0].steps[0].kind = super::PipelineStepKind::Agent {
+            agent_id: config.agents[0].id.clone(),
+            prompt: String::new(),
+            include_task: None,
+            timeout_seconds: Some(86400),
+        };
+        assert!(config.validate().is_ok());
+        for timeout in [0, 86401] {
+            config.pipelines[0].steps[0].kind = super::PipelineStepKind::Agent {
+                agent_id: config.agents[0].id.clone(),
+                prompt: String::new(),
+                include_task: None,
+                timeout_seconds: Some(timeout),
+            };
+            assert!(config.validate().is_err());
+        }
+        config.pipelines[0].steps[0].kind = super::PipelineStepKind::Shell {
             command: "true".into(),
             timeout_seconds: Some(1),
         };

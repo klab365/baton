@@ -99,6 +99,105 @@ fn config() -> baton_core::domain::project::ProjectConfig {
 }
 
 #[test]
+fn agent_deadline_fails_and_persists_without_retrying() {
+    struct WaitingRuntime {
+        calls: usize,
+    }
+    impl AgentRuntime for WaitingRuntime {
+        fn run_turn(
+            &mut self,
+            _: TurnRequest<'_>,
+            cancelled: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(RuntimeObservation) -> Result<(), String>,
+        ) -> Result<TurnResult, RuntimeError> {
+            self.calls += 1;
+            let started = std::time::Instant::now();
+            let watchdog = std::time::Duration::from_secs(5);
+            loop {
+                if cancelled() {
+                    return Err(RuntimeError::Cancelled);
+                }
+                if started.elapsed()
+                    >= std::time::Duration::from_millis(if self.calls == 1 { 500 } else { 2800 })
+                {
+                    return if self.calls == 1 {
+                        Ok(TurnResult {
+                            output: "needs report repair".into(),
+                            report: TurnReport::Invalid("invalid first report".into()),
+                            usage: None,
+                        })
+                    } else {
+                        Ok(turn_result(
+                            "completed after correction".into(),
+                            Some(AgentDecision {
+                                loop_complete: true,
+                                outcome: Outcome::Completed,
+                                summary: "completed after correction".into(),
+                                structured_handoff: Some(
+                                    serde_json::from_value(serde_json::json!({
+                                        "version": 1, "summary": "completed after correction"
+                                    }))
+                                    .unwrap(),
+                                ),
+                            }),
+                        ))
+                    };
+                }
+                if started.elapsed() > watchdog {
+                    return Err(RuntimeError::Failed("test watchdog expired".into()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        fn set_run_id(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_session_resumption(&self, _: &baton_core::domain::project::Agent) -> bool {
+            true
+        }
+    }
+    let fixture = Fixture::new();
+    let mut config = config();
+    if let baton_core::domain::project::PipelineStepKind::Agent {
+        timeout_seconds, ..
+    } = &mut config.pipelines[0].steps[0].kind
+    {
+        *timeout_seconds = Some(3);
+    }
+    let mut runtime = WaitingRuntime { calls: 0 };
+    start_pipeline(
+        &config,
+        "draft",
+        "task",
+        "agent-timeout",
+        &mut runtime,
+        &fixture.repo(),
+    )
+    .unwrap();
+    assert_eq!(
+        runtime.calls, 2,
+        "report correction should share the same deadline"
+    );
+    let run = fixture.repo().load("agent-timeout").unwrap();
+    assert_eq!(run.status, Status::Failed);
+    assert_eq!(
+        run.steps
+            .iter()
+            .filter(|step| step.step_id == "write")
+            .count(),
+        1
+    );
+    assert_eq!(run.steps[0].status, Status::Failed);
+    assert!(
+        run.steps[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Step write timed out after 3 seconds")
+    );
+}
+
+#[test]
 fn branching_handoff_is_the_complete_response_not_the_outcome_summary() {
     use baton_core::{
         domain::project::{Outcome, Transition},
@@ -317,11 +416,13 @@ fn same_agent_steps_receive_distinct_prompts_and_persist_exact_runtime_input() {
         agent_id: "writer".into(),
         prompt: "Draft the change".into(),
         include_task: None,
+        timeout_seconds: None,
     };
     pipeline.steps[1].kind = baton_core::domain::project::PipelineStepKind::Agent {
         agent_id: "writer".into(),
         prompt: "Review the change".into(),
         include_task: None,
+        timeout_seconds: None,
     };
     #[derive(Default)]
     struct RecordingRuntime {
@@ -486,6 +587,7 @@ fn human_feedback_reaches_builder_after_planner_and_repository_reload() {
         agent_id: "writer".into(),
         prompt: "Resume with the saved writer prompt".into(),
         include_task: None,
+        timeout_seconds: None,
     };
     pipeline.steps[0].transitions = vec![
         Transition {

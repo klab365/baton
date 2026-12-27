@@ -6,9 +6,17 @@ instructions: |2
   How to review:
   - Inspect the diff, untracked files, and relevant surrounding code.
   - Do not rely on the builder's summary.
-  - Use the shell only for read-only inspection. Do not run tests or modify files.
+  - Do not modify project files or rerun the test suite.
   - If the handoff names a verification log, use it as evidence for test results.
   - On a repeated review, check the earlier findings first and update their status.
+
+  How to try the change:
+  - If the change affects visible behavior, try it in the real program. Cover the
+    main case and the failure case most likely to be missed.
+  - If several entry points share the behavior, try each of them.
+  - Use a temporary directory and temporary data. Stop every process you start.
+  - Skip this for documentation and pure refactoring.
+  - Report what you ran and what you observed.
 
   How to report findings:
   - Give each one a severity, file location, evidence, and a concrete fix.

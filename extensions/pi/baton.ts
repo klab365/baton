@@ -77,6 +77,60 @@ function listRecords(value: unknown, page: number): string {
 	return boundedText(`Work sessions — ${navigation}\n${JSON.stringify(pages[page - 1], null, 2)}`);
 }
 
+function short(value: unknown, limit: number): string {
+	const text = String(value);
+	return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+function completionReport(record: Record<string, unknown>): string {
+	const steps = Array.isArray(record.steps) ? record.steps.filter((step): step is Record<string, unknown> => !!step && typeof step === "object") : [];
+	const successfulAgent = [...steps].reverse().find((step) => step.status === "succeeded" && ((typeof step.agentId === "string" && step.agentId !== "") || typeof (step.structuredHandoff as Record<string, unknown> | undefined)?.summary === "string"));
+	const handoff = successfulAgent?.structuredHandoff as Record<string, unknown> | undefined;
+	const summary = typeof handoff?.summary === "string" && handoff.summary.trim() ? handoff.summary : successfulAgent?.output;
+	const failure = record.status === "failed" ? [...steps].reverse().find((step) => step.status === "failed" || ["failed", "blocked", "rejected"].includes(String(step.outcome))) : undefined;
+	const parts: string[] = [];
+	if (typeof summary === "string" && summary.trim()) parts.push(`Last successful agent summary: ${short(summary, 800)}`);
+	if (failure) parts.push(`Failed step: ${short(failure.stepId ?? "unknown", 100)} — ${short(failure.error ?? failure.output ?? "error unavailable", 1000)}`);
+	const seen = new Map<string, number>();
+	for (const step of steps) if (typeof step.stepId === "string") seen.set(step.stepId, (seen.get(step.stepId) ?? 0) + 1);
+	const stepRows = steps.map((step) => {
+		const id = String(step.stepId ?? "unknown");
+		return `- ${short(id, 100)}${(seen.get(id) ?? 0) > 1 ? " (repeated)" : ""}: ${short(step.outcome ?? step.status ?? "result unavailable", 100)}${typeof step.durationMs === "number" ? ` · ${step.durationMs} ms` : ""}`;
+	});
+	const findings = new Map<string, Record<string, unknown>>();
+	for (const step of steps) {
+		const h = step.structuredHandoff as Record<string, unknown> | undefined;
+		if (Array.isArray(h?.findings)) for (const item of h.findings) if (item && typeof item === "object" && typeof (item as Record<string, unknown>).id === "string") findings.set((item as Record<string, unknown>).id as string, item as Record<string, unknown>);
+	}
+	const findingRows = [...findings.values()].filter((finding) => finding.status === "open").map((finding) => `- ${short(finding.id, 80)}: ${short(finding.description ?? "description unavailable", 180)}`);
+	let remaining = 5600 - parts.join("\n\n").length;
+	const groups = [["Steps:", stepRows], ["Open findings:", findingRows]] as const;
+	for (let index = 0; index < groups.length; index++) {
+		const [heading, rows] = groups[index]!;
+		if (!rows.length) continue;
+		const laterReserve = groups.slice(index + 1).reduce((size, [laterHeading, laterRows]) => laterRows.length ? size + laterHeading.length + laterRows[0]!.length + 35 : size, 0);
+		const accepted: string[] = [];
+		let used = heading.length + 1;
+		for (const row of rows) {
+			const omittedIfSkipped = rows.length - accepted.length;
+			const marker = `\n- … ${omittedIfSkipped} ${heading === "Steps:" ? "steps" : "findings"} omitted`.length;
+			if (used + row.length + 1 + (accepted.length + 1 < rows.length ? marker : 0) + laterReserve > remaining) break;
+			accepted.push(row);
+			used += row.length + 1;
+		}
+		const omitted = rows.length - accepted.length;
+		const section = `${heading}\n${accepted.join("\n")}${omitted ? `\n- … ${omitted} ${heading === "Steps:" ? "steps" : "findings"} omitted` : ""}`;
+		parts.push(section);
+		remaining -= section.length + 2;
+	}
+	return parts.length ? `\n\n${parts.join("\n\n")}` : "";
+}
+
+function terminalMessage(runId: string, status: string, record: Record<string, unknown>): string {
+	const insights = Array.isArray(record.steps) ? `\n\n${short(formatInsights(record.steps as Record<string, unknown>[]), 1200)}` : "";
+	return boundedText(`Baton ${runId} — ${status.toUpperCase()}${insights}${completionReport({ ...record, status: record.status ?? status })}`);
+}
+
 function formatInsights(steps: Record<string, unknown>[]) {
 	const executed = steps.filter((step) => step.status !== "pending" || Number(step.attempt) > 0);
 	// Shell and human steps have no agent and use no model.
@@ -284,16 +338,11 @@ export async function drive(
 				continue;
 			}
 			if (item.status !== "running") {
-				let usageSummary = "";
-				try {
-					const record = (await exec(["status", "--run", runId])) as { steps?: unknown };
-					if (Array.isArray(record.steps)) {
-						usageSummary = `\n\n${formatInsights(record.steps as Record<string, unknown>[])}`;
-					}
-				} catch {
+				let record: Record<string, unknown> = { status: item.status };
+				try { record = await exec(["status", "--run", runId]) as Record<string, unknown>; } catch {
 					// Preserve the terminal result if usage inspection is unavailable.
 				}
-				const message = `Baton ${runId} — ${item.status.toUpperCase()}${usageSummary}`;
+				const message = terminalMessage(runId, item.status, record);
 				show(message, `terminal:${runId}:${item.status}`);
 				ui.notify(message, item.status === "succeeded" ? "info" : "warning");
 				return;
@@ -335,6 +384,19 @@ export async function drive(
 			}, 1000);
 			try {
 				await exec(["execute", "--run", runId]);
+			} catch (executionError) {
+				try {
+					const record = await exec(["status", "--run", runId]) as Record<string, unknown>;
+					if (record.status === "failed" || record.status === "blocked" || record.status === "rejected") {
+						const message = terminalMessage(runId, String(record.status), record);
+						show(message, `terminal:${runId}:${record.status}`);
+						ui.notify(message, "warning");
+						return;
+					}
+				} catch {
+					// Preserve the execute error when persisted status is unavailable.
+				}
+				throw executionError;
 			} finally {
 				active = false;
 				clearInterval(timer);

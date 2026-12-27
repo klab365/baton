@@ -11,7 +11,7 @@ use baton_core::domain::work::{WorkCheck, WorkHumanAction, WorkSubmission};
 use baton_core::ports::{runs::RunRepository, runtime::AgentRuntimeFactory};
 use baton_core::{
     features::{
-        pipeline_engine::{REPORT_REJECTED, iteration_result, report_rejected},
+        pipeline_engine::{REPORT_REJECTED, iteration_result, report_rejected, step_timeout},
         work::*,
     },
     work_feature,
@@ -105,6 +105,7 @@ fn mark_usage_incomplete(
 
 enum StepFailure {
     Runtime(String),
+    Timeout(String),
     InvalidOutcome(String),
 }
 impl From<String> for StepFailure {
@@ -309,11 +310,22 @@ impl WorkApplication {
                 let observation_step = step.id.clone();
                 let execution_step = step.clone();
                 let loop_input = recorded_input.clone();
+                let agent_deadline = matches!(
+                    step.kind,
+                    baton_core::domain::project::PipelineStepKind::Agent { .. }
+                )
+                .then(|| step.timeout_seconds())
+                .flatten()
+                .map(|seconds| {
+                    std::time::Instant::now() + std::time::Duration::from_secs(u64::from(seconds))
+                });
                 let execution = tokio::task::spawn_blocking(move || -> Result<_, StepFailure> {
                     let cancelled = baton_core::features::pipeline_engine::cancellation_probe(
                         &repository,
                         cancellation_id.clone(),
                     );
+                    let deadline = agent_deadline;
+                    let agent_cancelled = baton_core::features::pipeline_engine::agent_step_cancelled(&cancelled, deadline);
                     if let Some(command) = command {
                         let result =
                             runtime.execute_shell(&workspace, &command, timeout, &cancelled)?;
@@ -434,9 +446,10 @@ impl WorkApplication {
                                 allowed_outcomes: &allowed,
                                 session: if history_required { TurnSession::ResumeRequired } else { TurnSession::ResumeIfAvailable },
                             },
-                            &cancelled,
+                            &agent_cancelled,
                             &mut observer,
-                        ).map_err(|error| StepFailure::Runtime(error.to_string()))?;
+                        ).map_err(|error| step_timeout(&execution_step, deadline).map_or_else(|| StepFailure::Runtime(error.to_string()), StepFailure::Timeout))?;
+                        if let Some(error) = step_timeout(&execution_step, deadline) { return Err(StepFailure::Timeout(error)); }
                         let output = turn.output;
                         match turn.usage {
                             Some(next) => {
@@ -467,6 +480,7 @@ impl WorkApplication {
                             report_error,
                         ) {
                             Ok((outcome, summary, structured_handoff)) => {
+                                if let Some(error) = step_timeout(&execution_step, deadline) { return Err(StepFailure::Timeout(error)); }
                                 let usage = usage.borrow().clone().map(|usage| {
                                     if usage_incomplete {
                                         mark_usage_incomplete(usage)
@@ -524,7 +538,12 @@ impl WorkApplication {
                             .await?;
                         return Err(message);
                     }
-                    Err(StepFailure::Runtime(error)) => {
+                    Err(failure @ (StepFailure::Runtime(_) | StepFailure::Timeout(_))) => {
+                        let (error, timed_out) = match failure {
+                            StepFailure::Runtime(error) => (error, false),
+                            StepFailure::Timeout(error) => (error, true),
+                            StepFailure::InvalidOutcome(_) => unreachable!(),
+                        };
                         let failure = if error.contains("reconcile side effects")
                             && error.contains("baton-inflight")
                         {
@@ -561,15 +580,23 @@ impl WorkApplication {
                                 attempt,
                                 input: recorded_input,
                                 failure,
-                                failure_detail: step
-                                    .command()
-                                    .map(|_| format!("Shell step '{}' failed: {error}", step.id)),
+                                failure_detail: if timed_out {
+                                    Some(error.clone())
+                                } else {
+                                    step.command().map(|_| {
+                                        format!("Shell step '{}' failed: {error}", step.id)
+                                    })
+                                },
                             })
                             .await?;
-                        return Err(step.command().map_or_else(
-                            || failure.message().to_owned(),
-                            |_| format!("Shell step '{}' failed: {error}", step.id),
-                        ));
+                        return Err(if timed_out {
+                            error
+                        } else {
+                            step.command().map_or_else(
+                                || failure.message().to_owned(),
+                                |_| format!("Shell step '{}' failed: {error}", step.id),
+                            )
+                        });
                     }
                 };
                 let result = serde_json::to_value(WorkProgress::from(

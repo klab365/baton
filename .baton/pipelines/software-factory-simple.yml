@@ -1,16 +1,23 @@
 ---
 id: software-factory-simple
+maxAttempts: 20
 steps:
 - id: build
   name: Implement and verify
   agentId: factory-builder
+  timeoutSeconds: 1800
   includeTask: true
   prompt: |
     - Implement the complete task.
     - The next step runs the full checks; do not run the full suite here.
+    - Report blocked if you need a decision from the requester, for example when a
+      requirement is ambiguous or a review finding cannot be resolved safely. State
+      the question and the options.
   transitions:
   - outcome: completed
     to: verify
+  - outcome: blocked
+    to: build-help
   type: agent
 
 - id: verify
@@ -27,12 +34,39 @@ steps:
 - id: review
   name: Independent review
   agentId: factory-reviewer
+  timeoutSeconds: 600
   includeTask: true
   prompt: |
     - Automated verification has passed. Review the implementation against the task.
+    - Report blocked instead of revise if a finding needs a decision from the
+      requester, or if it stays open because the builder considers it unsolvable.
+      State the question and the options.
+    - Treat explicit human decisions as final. Do not raise a decided finding again.
   transitions:
   - outcome: completed
     to: null
   - outcome: revise
     to: build
+  - outcome: blocked
+    to: review-help
   type: agent
+
+- id: build-help
+  name: Answer the builder's question
+  type: human
+  transitions:
+  - outcome: responded
+    to: build
+  - outcome: rejected
+    to: null
+
+- id: review-help
+  name: Decide on the review finding
+  type: human
+  transitions:
+  - outcome: approved
+    to: review
+  - outcome: responded
+    to: build
+  - outcome: rejected
+    to: null

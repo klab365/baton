@@ -531,13 +531,34 @@ mod web_tests {
     }
 
     #[test]
-    #[should_panic(expected = "failed to recover interrupted runs")]
-    fn startup_surfaces_run_recovery_errors() {
+    fn startup_skips_broken_runs_and_recovers_valid_runs() {
         let project = tempfile::tempdir().unwrap();
-        let runs = project.path().join(".baton/runs");
-        std::fs::create_dir_all(&runs).unwrap();
-        std::fs::write(runs.join("broken.json"), b"invalid json").unwrap();
-        AppState::new(project.path().to_path_buf());
+        let runs_dir = project.path().join(".baton/runs");
+        std::fs::create_dir_all(&runs_dir).unwrap();
+        let broken_path = runs_dir.join("broken.json");
+        std::fs::write(&broken_path, b"invalid json").unwrap();
+        let valid_path = runs_dir.join("valid.json");
+        std::fs::write(
+            &valid_path,
+            br#"{
+            "id":"valid","pipelineId":"pipeline","task":"task",
+            "startedAt":"2026-01-01T00:00:00Z","endedAt":null,"durationMs":null,
+            "status":"running","steps":[]
+        }"#,
+        )
+        .unwrap();
+
+        let _state = AppState::new(project.path().to_path_buf());
+        let repository = FilesystemRunRepository(project.path().to_path_buf());
+        let listed = repository.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "valid");
+        assert_eq!(
+            listed[0].status,
+            baton_core::domain::pipeline::Status::Failed
+        );
+        assert!(repository.load("broken").is_err());
+        assert_eq!(std::fs::read(broken_path).unwrap(), b"invalid json");
     }
 
     #[tokio::test]

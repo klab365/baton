@@ -838,3 +838,104 @@ test("clears the status when a CLI command fails", async () => {
 	).rejects.toThrow("offline");
 	expect(statuses).toEqual([undefined]);
 });
+
+test("terminal run report includes steps, latest open findings, failures, and tolerates legacy data", async () => {
+	for (const scenario of [
+		{ status: "succeeded", stepStatus: "succeeded", handoff: { summary: "Ready", findings: [{ id: "F1", status: "open", description: "Fix it" }] }, expected: ["Last successful agent summary: Later", "build (repeated): completed · 12 ms", "Open findings:", "F2: Open finding"] },
+		{ status: "failed", stepStatus: "failed", error: "compiler broke", handoff: undefined, expected: ["Failed step: build — compiler broke"] },
+		{ status: "succeeded", stepStatus: "succeeded", handoff: undefined, expected: [] },
+	]) {
+		const messages: string[] = [];
+		let call = 0;
+		await drive("report-run", async (args) => {
+			if (args[0] === "next") return ++call === 1 ? { status: "running", step: { id: "build", name: "Build" }, attempt: 1 } : { status: scenario.status };
+			if (args[0] === "execute") return {};
+			return { status: scenario.status, steps: [
+				{ stepId: "build", status: scenario.stepStatus, outcome: "completed", durationMs: 12, error: scenario.error, structuredHandoff: scenario.handoff },
+				...(scenario.handoff ? [{ stepId: "build", status: "succeeded", outcome: "completed", durationMs: 12, structuredHandoff: { summary: "Later", findings: [{ id: "F1", status: "resolved" }, { id: "F2", status: "open", description: "Open finding" }] } }] : []),
+			] };
+		}, ui(), (text) => messages.push(text));
+		const terminal = messages.at(-1)!;
+		for (const expected of scenario.expected) expect(terminal).toContain(expected);
+		if (scenario.expected.includes("Open findings:")) expect(terminal).not.toContain("Fix it");
+		if (!scenario.handoff) expect(terminal).not.toContain("Last successful agent summary");
+		expect(terminal.length).toBeLessThanOrEqual(8000);
+	}
+});
+
+test("reports persisted failures when execute rejects and uses terminal outcome diagnostics", async () => {
+	const messages: string[] = [];
+	const calls: string[][] = [];
+	await drive("failed-run", async (args) => {
+		calls.push(args);
+		if (args[0] === "next") return { status: "running", step: { id: "check", name: "Check" }, attempt: 1 };
+		if (args[0] === "execute") throw new Error("CLI rejected failed execution");
+		return { status: "failed", steps: [{ stepId: "prior", agentId: "writer", status: "succeeded", outcome: "completed", durationMs: 7, usage: { inputTokens: 5 } }, { stepId: "check", status: "succeeded", outcome: "blocked", output: "exit status 2", durationMs: 7 }] };
+	}, ui(), (text) => messages.push(text));
+	expect(messages.at(-1)).toContain("Failed step: check — exit status 2");
+	expect(messages.at(-1)).toContain("check: blocked · 7 ms");
+	expect(messages.at(-1)).toContain("Duration: 14 ms (complete)");
+	expect(messages.at(-1)).toContain("5 (partial)");
+	expect(calls).toContainEqual(["status", "--run", "failed-run"]);
+});
+
+test("bounds completion details and chooses the latest successful agent output", async () => {
+	const messages: string[] = [];
+	await drive("long-run", async (args) => {
+		if (args[0] === "next") return { status: "succeeded" };
+		return { status: "succeeded", steps: [
+			{ stepId: "agent", agentId: "writer", status: "succeeded", output: "Old summary" },
+			{ stepId: "agent", agentId: "writer", status: "succeeded", output: "New summary " + "x".repeat(12000), durationMs: 1 },
+			{ stepId: "shell", agentId: "", status: "succeeded", output: "shell done" },
+			{ stepId: "review", status: "succeeded", structuredHandoff: { findings: Array.from({ length: 80 }, (_, i) => ({ id: `F${i}`, status: "open", description: "z".repeat(10000) })) } },
+		] };
+	}, ui(), (text) => messages.push(text));
+	const terminal = messages.at(-1)!;
+	expect(terminal.length).toBeLessThanOrEqual(8000);
+	expect(terminal).toContain("New summary");
+	expect(terminal).not.toContain("Old summary");
+	expect(terminal).toContain("Steps:");
+	expect(terminal).toContain("Open findings:");
+});
+
+test("does not mislabel a cancelled run with historical failed attempts", async () => {
+	const messages: string[] = [];
+	let next = 0;
+	await drive("cancelled-run", async (args) => {
+		if (args[0] === "next") return ++next === 1 ? { status: "running", step: { id: "retry", name: "Retry" }, attempt: 2 } : { status: "cancelled" };
+		if (args[0] === "execute") return {};
+		return { status: "cancelled", steps: [{ stepId: "retry", status: "failed", error: "historical failure", durationMs: 1 }] };
+	}, ui(), (text) => messages.push(text));
+	expect(messages.at(-1)).toContain("retry: failed · 1 ms");
+	expect(messages.at(-1)).not.toContain("Failed step:");
+});
+
+test("includes all short steps and findings beyond former row caps", async () => {
+	const messages: string[] = [];
+	await drive("many-run", async (args) => {
+		if (args[0] === "next") return { status: "succeeded" };
+		return { status: "succeeded", steps: Array.from({ length: 22 }, (_, i) => ({
+			stepId: `s${i}`, status: "succeeded", structuredHandoff: { findings: [{ id: `F${i}`, status: "open", description: "small" }] },
+		})) };
+	}, ui(), (text) => messages.push(text));
+	for (const value of ["s0", "s21", "F0", "F21"]) expect(messages.at(-1)).toContain(value);
+});
+
+test("reserves an open finding and failure diagnostic amid dense step output", async () => {
+	const messages: string[] = [];
+	let next = 0;
+	await drive("dense-failed", async (args) => {
+		if (args[0] === "next") return ++next === 1 ? { status: "running", step: { id: "last", name: "Last" }, attempt: 1 } : { status: "failed" };
+		if (args[0] === "execute") throw new Error("execution failed");
+		return { status: "failed", steps: [
+			...Array.from({ length: 50 }, (_, i) => ({ stepId: `step-${i}-${"x".repeat(90)}`, status: "succeeded", outcome: "completed", durationMs: 1 })),
+			{ stepId: "last", status: "failed", error: "important failure diagnostic" },
+			{ stepId: "finding", status: "succeeded", structuredHandoff: { findings: [{ id: "F-important", status: "open", description: "y".repeat(180) }] } },
+		] };
+	}, ui(), (text) => messages.push(text));
+	const terminal = messages.at(-1)!;
+	expect(terminal.length).toBeLessThanOrEqual(8000);
+	expect(terminal).toContain("Open findings:");
+	expect(terminal).toContain("F-important");
+	expect(terminal).toContain("Failed step: last — important failure diagnostic");
+});

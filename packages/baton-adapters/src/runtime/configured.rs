@@ -913,17 +913,88 @@ printf 'handoff'
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let pi = root.path().join("pi");
-        std::fs::write(&pi, "#!/bin/sh\nsleep 30 &\nwait\n").unwrap();
+        let child_pid = root.path().join("child.pid");
+        std::fs::write(
+            &pi,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}.tmp'\nmv '{}.tmp' '{}'\nwait\n",
+                child_pid.display(),
+                child_pid.display(),
+                child_pid.display()
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut runtime = ConfiguredRuntime::new(root.path().join("vault"), vec![]);
         runtime.pi_command = pi.into();
         let agent: Agent = serde_json::from_value(serde_json::json!({"id":"pi", "instructions":"role", "provider":"pi", "skillIds":[], "allowedTools":[]})).unwrap();
         let started = std::time::Instant::now();
         let error = cancellable(&mut runtime, root.path(), &agent, &|| {
-            started.elapsed() > std::time::Duration::from_millis(100)
+            started.elapsed() > std::time::Duration::from_secs(3)
+                || (child_pid.exists() && started.elapsed() > std::time::Duration::from_millis(100))
         });
         assert!(matches!(error, RuntimeError::Cancelled));
-        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        assert!(child_pid.exists(), "child did not start");
+        let pid: i32 = std::fs::read_to_string(child_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let stopped = std::time::Instant::now();
+        loop {
+            let mut query = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let query_started = std::time::Instant::now();
+            loop {
+                if query.try_wait().unwrap().is_some() {
+                    break;
+                }
+                if query_started.elapsed() > std::time::Duration::from_secs(1) {
+                    let _ = query.kill();
+                    let _ = query.wait();
+                    panic!("process-state query exceeded its watchdog");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let status = query.wait_with_output().unwrap();
+            assert!(
+                status.stderr.is_empty()
+                    && (status.status.success() || status.status.code() == Some(1)),
+                "could not inspect child process state: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+            let state = String::from_utf8_lossy(&status.stdout);
+            if status.status.code() == Some(1) {
+                assert!(
+                    state.trim().is_empty(),
+                    "unexpected process state: {}",
+                    state.trim()
+                );
+                break;
+            }
+            assert!(
+                status.status.success(),
+                "ps failed unexpectedly: {status:?}"
+            );
+            assert!(
+                !state.trim().is_empty(),
+                "ps succeeded without a process state"
+            );
+            if state.trim_start().starts_with('Z') {
+                break;
+            }
+            assert!(
+                stopped.elapsed() < std::time::Duration::from_secs(2),
+                "Pi child still running after cancellation: {}",
+                state.trim()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[cfg(unix)]
