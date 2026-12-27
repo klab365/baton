@@ -150,7 +150,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "baton-adapters"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "async-trait",
  "baton-core",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "baton-cli"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "baton-adapters",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "baton-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "async-trait",
  "medi-rs",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "baton-server"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "baton-web"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "bitflags"
