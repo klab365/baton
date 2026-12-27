@@ -12,9 +12,22 @@ Install Baton as described in the [README](../Readme.md). Choose a **trusted Git
 baton /path/to/project
 ```
 
-On first launch, accept the terminal initialization prompt, or open <http://127.0.0.1:5173> and choose **Set up project**. This initializes an empty configuration; Baton does not automatically create the example pipeline or download skills. Set `BATON_PORT` if needed.
+On first launch, Baton initializes an empty configuration in `.baton/` automatically. Open <http://127.0.0.1:5173> for the UI. Baton does not automatically create the example pipeline or download skills. Set `BATON_PORT` if needed.
 
 Install Pi on the machine running Baton and sign in directly in Pi. Pi loads `AGENTS.md` from the project automatically; put further required instructions in the agent prompt, pipeline prompt or an assigned skill. See [runtime orchestration](orchestration.md).
+
+### Shortcut: copy the example
+
+Instead of steps 2–4, you can copy the example configuration into a project without existing agents, pipelines or skills. Start Baton once so that it generates `.baton/project.yml`, stop it, then run this from your project, with `/path/to/baton` pointing to a checkout of this repository:
+
+```sh
+mkdir -p .agents/skills
+cp -R /path/to/baton/examples/demo/.baton/agents /path/to/baton/examples/demo/.baton/pipelines .baton/
+cp -R /path/to/baton/examples/demo/.agents/skills/. .agents/skills/
+baton run pipelines
+```
+
+Do not copy the example's `project.yml`: its `projectId` identifies local session storage and must be unique per project. Review the copied instructions, adapt them to your project, then start Baton again and continue with [step 5](#5-run-a-task).
 
 ## 2. Import skills
 

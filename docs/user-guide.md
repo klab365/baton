@@ -18,7 +18,7 @@ For a complete worked pipeline, follow [Getting started: build a Software Factor
 
 1. Install the CLI using the [installation instructions](../Readme.md#install-the-cli). Release binaries include the API and web UI; Node and Bun are not required to run them.
 2. In a trusted Git project, run `baton .` or `baton /path/to/project`. With no path, Baton uses the current directory. The project directory must exist.
-3. On the first launch, accept the terminal initialization prompt. Alternatively, open the UI and choose **Set up project**. This creates an empty configuration, not a default pipeline. Open <http://127.0.0.1:5173>; set `BATON_PORT` to use a different port.
+3. On the first launch, Baton creates an empty configuration in `.baton/` automatically, not a default pipeline. Outside a Git repository it also runs `git init` and creates an initial commit. Open <http://127.0.0.1:5173>; set `BATON_PORT` to use a different port.
 4. Install Pi and sign in to your provider there; **Settings** shows the steps. Under **Skills**, optionally import reusable instructions. Create one or more **Agents**, then a **Pipeline**. Finally, create and start a **Task**.
 5. Use **Runs** to inspect execution and respond when a human step is waiting.
 
@@ -94,7 +94,7 @@ After a backend restart, a previously waiting run remains available for a human 
 | `AGENTS.md`            | Project instructions; loaded by Pi for every agent                                       |
 | Local session directory | Pi sessions, outside the project; may contain sensitive output                         |
 
-Baton creates `.baton/.gitignore` for task and run directories if missing; it does not replace an existing one. Ensure your own ignore rules protect private task and run data. Project configuration is validated and uses revision checks to reject stale edits. See [project configuration](project-configuration.md) for storage details.
+Baton creates `.baton/.gitignore` for task and run directories if missing; it does not replace an existing one. Commit `.baton/project.yml`, `.baton/.gitignore`, `.baton/agents/`, `.baton/pipelines/` and `.agents/skills/`; keep `.baton/tasks/`, `.baton/runs/` and `.baton/work/` out of version control. Ensure your own ignore rules protect private task and run data. Project configuration is validated and uses revision checks to reject stale edits. See [project configuration](project-configuration.md) for storage details.
 
 Use one backend per project directory. Restrict access to the local UI, project files, worktrees and session directory. Neither a worktree nor prompt instructions are security boundaries.
 
@@ -118,7 +118,7 @@ baton cleanup <project-directory> <run-id>
 
 ## Troubleshooting and limitations
 
-- **Project setup screen:** initialize with **Set up project**. An invalid existing config is not silently replaced; inspect the displayed error and [configuration documentation](project-configuration.md).
+- **Project setup screen:** normally skipped because the CLI initializes the project at startup; if it appears, choose **Set up project**. An invalid existing config is not silently replaced; inspect the displayed error and [configuration documentation](project-configuration.md).
 - **Cannot select a model or start an agent:** run `pi --list-models` on the Baton machine under the same user account, and check Pi's sign-in and the selected model.
 - **Skill unavailable:** check the assigned ID and `.agents/skills/<id>/SKILL.md`. Import is a one-time copy, not automatic synchronization. Existing skills may require explicit replacement confirmation.
 - **Run fails at a routed agent step:** verify the agent called `report_outcome` with an outcome configured on that step. Check the step error and trace.
