@@ -105,11 +105,14 @@ const currentVisits = $derived(
 const loopWarning = $derived(
 	data.run.status === "waitingHuman" &&
 		!attempts.some((step) => step.status === "waitingHuman")
-		? [...data.run.events]
-				.reverse()
-				.find((event) =>
-					event.message?.startsWith("Possible unproductive loop:"),
-				)?.message
+		? (data.run.reviewPause ??
+				// Runs paused by an older version kept the reason only in their events.
+				[...data.run.events]
+					.reverse()
+					.find((event) =>
+						event.message?.startsWith("Possible unproductive loop:"),
+					)?.message ??
+				"Waiting for your guidance to continue.")
 		: undefined,
 );
 const latestHandoff = $derived(

@@ -32,8 +32,8 @@ Every Pi pipeline agent step receives Baton’s automatically injected `report_o
 
 1. Baton invokes the configured agent with the step context and task instructions.
 2. The agent must call `report_outcome`, including a structured handoff and an explicit `loop_complete` boolean.
-3. With `loop_complete: false`, Baton ignores that call's pipeline outcome, includes the previous result in the next prompt, and invokes the same agent step again.
-4. With `loop_complete: true`, Baton validates the handoff and outcome, then evaluates the step's transitions.
+3. `loop_complete` refers to the agent's own work in this step, not to the whole task. With `outcome: completed` and `loop_complete: false`, Baton ignores that call's pipeline outcome, includes the previous result in the next prompt, and invokes the same agent step again.
+4. With `loop_complete: true`, or with any outcome other than `completed`, Baton validates the handoff and outcome, then evaluates the step's transitions.
 5. If the agent never reports completion before the limit, Baton fails the step. Missing or invalid reports use the bounded report-repair path.
 
 Example tool arguments:
@@ -51,7 +51,7 @@ Example tool arguments:
 }
 ```
 
-On an intermediate call, `outcome` is required and must be allowed by the step, but it does not route the pipeline. Only the final call (`loop_complete: true`) selects the transition. The agent's `summary` and structured handoff describe progress; Baton feeds the previous runtime result into the next iteration.
+On an intermediate call, `outcome` is required and must be allowed by the step, but it does not route the pipeline. Only the final call (`loop_complete: true` or an outcome other than `completed`) selects the transition. The agent's `summary` and structured handoff describe progress; Baton feeds the previous runtime result into the next iteration.
 
 The default per-agent loop limit is 100. A step's `maxAttempts` overrides that loop limit and also caps visits to that step. The pipeline-level `maxAttempts` is a separate run-wide cap on started step visits (default 50); inner Ralph iterations do not create additional step attempts or consume that global visit count. Shell and human steps do not have agent loops.
 
@@ -82,7 +82,7 @@ A transition is an exact outcome-to-destination mapping:
     to: build
 ```
 
-After an agent's final `report_outcome` (`loop_complete: true`), Baton selects the edge whose `outcome` exactly matches the report. `to` names an existing step, or `null` ends the run. Each agent step can report only outcomes configured for that step. The reviewer's generic `revise` route returns to build; the builder handles its own unfinished work inside its Ralph loop before reporting `completed`.
+After an agent's final `report_outcome`, Baton selects the edge whose `outcome` exactly matches the report. `to` names an existing step, or `null` ends the run. Each agent step can report only outcomes configured for that step. The reviewer's generic `revise` route returns to build; the builder handles its own unfinished work inside its Ralph loop before reporting `completed`.
 
 Every step must have at least one explicit transition. A transition with `to: null` explicitly ends the run. A configured terminal outcome generally succeeds, while `failed` and `blocked` end in failure. Baton rejects missing/empty transition lists when loading new project configuration; historical snapshots receive compatibility transitions when read.
 

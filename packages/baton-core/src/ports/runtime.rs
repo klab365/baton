@@ -79,7 +79,9 @@ impl AgentDecision {
             .transpose()?;
 
         let decision = Self {
-            loop_complete: report.loop_complete,
+            // Any other outcome hands the work over, so the step is over. Agents tend to read
+            // `loop_complete` as "the task is done" and would otherwise repeat the step.
+            loop_complete: report.loop_complete || report.outcome != Outcome::Completed,
             outcome: report.outcome,
             summary,
             structured_handoff,
@@ -128,7 +130,7 @@ pub fn report_outcome_description(allowed_outcomes: &[Outcome]) -> String {
             .join(", ")
     };
     format!(
-        "Use this control tool to report each agent turn. Set loop_complete=false to continue the same step and true only when finished. Allowed outcomes: {allowed}. For blocked outcomes, include a blocker_reason; human_action is optional. Include the complete handoff in summary. The structured_handoff requires a nonblank summary and may include findings (stable unique ID, open/resolved/accepted status, nonblank description), verification evidence (description and result), and nextAction. Maximum 128 findings and 16384 JSON bytes. Agent verification is an assertion, not independently verified."
+        "Use this control tool to report each agent turn. loop_complete refers to your own work in this step, not to the whole task: set it to true when you are done or someone else must act next, and to false only to continue this step yourself. Outcomes other than completed always end the step. Allowed outcomes: {allowed}. For blocked outcomes, include a blocker_reason; human_action is optional. Include the complete handoff in summary. The structured_handoff requires a nonblank summary and may include findings (stable unique ID, open/resolved/accepted status, nonblank description), verification evidence (description and result), and nextAction. Maximum 128 findings and 16384 JSON bytes. Agent verification is an assertion, not independently verified."
     )
 }
 
@@ -183,6 +185,26 @@ mod report_outcome_tests {
             report_outcome_description(&[]),
             report_outcome_description(&[Outcome::Completed])
         );
+    }
+
+    #[test]
+    fn outcomes_that_hand_over_end_the_step() {
+        let complete = |outcome: &str| {
+            let report = json!({"loop_complete": false, "outcome": outcome, "summary": "Report", "blocker_reason": "reason"});
+            AgentDecision::from_report(
+                report,
+                &[
+                    Outcome::Completed,
+                    Outcome::Revise,
+                    Outcome::Blocked,
+                    Outcome::Failed,
+                ],
+            )
+            .unwrap()
+            .loop_complete
+        };
+        assert!(!complete("completed"));
+        assert!(complete("revise") && complete("blocked") && complete("failed"));
     }
 
     #[test]

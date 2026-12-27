@@ -193,6 +193,7 @@ pub fn cancel_run(repository: &dyn RunRepository, id: &str) -> Result<PipelineRu
         ));
     }
     run.status = Status::Cancelled;
+    run.review_pause = None;
     run.pending_actions.clear();
     let now = utc_now();
     for step in &mut run.steps {
