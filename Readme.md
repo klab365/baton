@@ -1,10 +1,35 @@
-# Baton
+# Baton — Software Factories as Code
 
-Baton orchestrates AI agents through configurable pipelines. Like a relay baton, it passes work and context from one step to the next, coordinating agents and human decisions along the way. It combines a Rust API and CLI with a SvelteKit interface for configuring agents, managing tasks and reviewing runs. Baton controls the workflow; agent runtimes execute individual steps.
+Define your development process in YAML. Baton runs it with AI agents, automated checks, and human decisions — from issue to pull request.
+
+**[Run your first factory](docs/getting-started.md)** · **[Explore the YAML](examples/launch-demo/.baton/pipelines/launch-demo.yml)**
+
+Your coding agent knows how to write code. How does it know when your team is ready to ship? Baton is a Software Factory Runtime. Put your workflow in the repository: who builds, what gets tested, who reviews, and when a human steps in. Change the process with a pull request.
+
+This step from the [launch demo](examples/launch-demo/) runs a check. If it passes, an independent review starts; if it fails, the output goes back to the builder:
+
+```yaml
+- id: check
+  name: Run the checks
+  type: shell
+  command: sh ./check.sh
+  timeoutSeconds: 60
+  transitions:
+  - outcome: completed
+    to: review
+  - outcome: failed
+    to: build
+```
+
+- **Review the workflow like code.** Version agent instructions and pipeline changes alongside your project.
+- **A failed check is a route, not a dead end.** Send the result back to the builder or pause for a human decision.
+- **Pass the baton, not the entire conversation.** Choose which steps see the original task and what gets handed over.
 
 ![Example workflow: plan, build, review and human decision](docs/assets/software-factory.gif)
 
 _An example workflow; pipeline steps and transitions are configurable._
+
+Baton runs locally as a Rust API and CLI with a SvelteKit interface. It controls the workflow; the Pi CLI executes the agent steps. Baton does not fetch issues, commit, push or open pull requests by itself: you put the issue text in the task, and a pipeline publishes only if you configure an agent to do so.
 
 ## Install the CLI
 
@@ -37,7 +62,7 @@ Open <http://127.0.0.1:5173> for the embedded UI. The CLI always binds to `127.0
 
 A worktree is **not a sandbox**: agents may run commands with the permissions of the Baton process. Use a container, VM or dedicated OS user for stronger isolation. Task prompts and run data are local and can be sensitive.
 
-Pipeline shell steps run their configured `sh -c` command in the task worktree, with the Baton process's permissions (not in a sandbox). They stop on cancellation and time out after 300 seconds by default; set `timeoutSeconds` per shell step (1–86400 seconds) to change the limit. Exit code 0 produces `completed`; all other exit statuses and timeouts produce `failed`. Configure transitions for those outcomes to route results; without a matching route, failures stop the run. The exit status and bounded stdout/stderr are passed to later steps. Shell steps do not create commits and are not supported in external `baton work` sessions.
+Pipeline shell steps run their configured `sh -c` command in the task worktree, with the Baton process's permissions (not in a sandbox). They stop on cancellation and time out after 300 seconds by default; set `timeoutSeconds` per shell step (1–86400 seconds) to change the limit. Exit code 0 produces `completed`; all other exit statuses and timeouts produce `failed`. Configure transitions for those outcomes to route results; without a matching route, failures stop the run. The exit status and bounded stdout/stderr are passed to later steps. Baton does not commit their changes.
 
 Agents can be configured with an explicit allowed tool list in the Agents UI. An omitted list preserves the default tools; an empty list disables all agent work tools. Baton automatically injects the required `report_outcome` control tool into every Pi agent execution; it is not configurable. Disabling `write` and `edit` does not prevent changes if `shell` is enabled: shell commands can modify files and access resources outside the worktree.
 
@@ -93,8 +118,11 @@ mise run build
 
 ## Documentation
 
+Start with the [documentation overview](docs/README.md), or go directly to a topic:
+
 - [User guide](docs/user-guide.md) — features, workflows, CLI and troubleshooting
 - [Getting started: build a Software Factory](docs/getting-started.md) and the [example project](examples/demo/)
+- [Launch demo](examples/launch-demo/) — a failing check, a fix, a review and a human approval
 - [Architecture and request lifecycle](docs/architecture.md)
 - [Project configuration](docs/project-configuration.md)
 - [Pipelines](docs/pipelines.md) and [workflow transitions](docs/workflow-transitions.md)

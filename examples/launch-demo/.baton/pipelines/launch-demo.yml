@@ -1,0 +1,76 @@
+---
+id: launch-demo
+maxAttempts: 12
+steps:
+- id: check
+  name: Run the checks
+  type: shell
+  command: sh ./check.sh
+  timeoutSeconds: 60
+  transitions:
+  - outcome: completed
+    to: review
+  - outcome: failed
+    to: build
+
+- id: build
+  name: Fix the code
+  type: agent
+  agentId: builder
+  includeTask: true
+  prompt: |
+    Use the check output in the handoff to complete the task. The next step runs
+    the checks again.
+  transitions:
+  - outcome: completed
+    to: check
+  - outcome: blocked
+    to: help
+
+- id: review
+  name: Independent review
+  type: agent
+  agentId: reviewer
+  includeTask: true
+  prompt: |
+    The checks have passed. Review the worktree diff against the task.
+  transitions:
+  - outcome: completed
+    to: approval
+  - outcome: revise
+    to: build
+  - outcome: blocked
+    to: help
+
+- id: approval
+  name: Human approval
+  type: human
+  transitions:
+  - outcome: approved
+    to: commit
+  - outcome: responded
+    to: build
+  - outcome: rejected
+    to: null
+
+- id: commit
+  name: Create a local commit
+  type: agent
+  agentId: committer
+  includeTask: true
+  prompt: |
+    Commit the approved changes on the current branch. Do not push.
+  transitions:
+  - outcome: completed
+    to: null
+  - outcome: blocked
+    to: help
+
+- id: help
+  name: Resolve a blocker
+  type: human
+  transitions:
+  - outcome: responded
+    to: build
+  - outcome: rejected
+    to: null

@@ -47,7 +47,7 @@ Assign skills to an agent in the agent editor. Baton appends assigned `SKILL.md`
 
 ## Pipelines and routing
 
-In **Pipelines → Create pipeline**, give the pipeline an ID (also used as its display name) and add agent or human-wait steps. Create agents first: a pipeline cannot be built without them. The first listed step starts the run. Only one step executes at a time; a pipeline can loop, but does not execute parallel branches.
+In **Pipelines → Create pipeline**, give the pipeline an ID (also used as its display name) and add agent, shell or human-wait steps. Create agents first: a pipeline cannot be built without them. The first listed step starts the run. Only one step executes at a time; a pipeline can loop, but does not execute parallel branches.
 
 ### Sequential steps
 
@@ -124,7 +124,7 @@ baton cleanup <project-directory> <run-id>
 - **Run fails at a routed agent step:** verify the agent called `report_outcome` with an outcome configured on that step. Check the step error and trace.
 - **Run remains in a loop or waits:** Baton pauses before the next step when an agent reports the same `blocked` or `revise` outcome and summary three times for the same step, ignoring case and whitespace. Intervening steps do not reset this count; a different outcome or summary from that step, or a `responded` action at a configured human step, does. After continuing an escalation, another three identical findings trigger another pause. Inspect the recorded attempts and worktree, optionally enter guidance, and send a response (`responded`) to continue; cancellation is also available. The pause and worktree survive a server restart. Exact text matching can miss reworded or partially repeated findings and can flag a real, still-relevant blocker; it does not infer progress from file changes or stop ordinary successful build/review repetitions. Step and global `maxAttempts` limits remain independent hard limits (global default 50); reaching one ends the run as limit-exhausted rather than creating a resumable loop pause. Human waits never auto-approve.
 - **Run interrupted by restart:** steps interrupted while running are not repeated. Inspect the failed run and worktree before starting another run.
-- **Tests appear successful:** agent-reported checks are not a deterministic Baton quality gate. Inspect actual commands/results and rely on independent CI as appropriate.
-- **Execution boundaries:** only local execution is supported; no remote execution targets or parallel branches. Native command/test pipeline steps, automatic merges and automatic Baton commits are not provided.
+- **Tests appear successful:** agent-reported checks are not a deterministic Baton quality gate. Use a shell step to run a check yourself and route on its exit status. Inspect actual commands/results and rely on independent CI as appropriate.
+- **Execution boundaries:** only local execution is supported; no remote execution targets or parallel branches. Automatic merges and automatic Baton commits are not provided.
 
 For a complete walkthrough see [Getting started](getting-started.md); for details see [Pipelines](pipelines.md), [Tasks](tasks.md), [Skills](skills.md) and [Runtime orchestration](orchestration.md).
