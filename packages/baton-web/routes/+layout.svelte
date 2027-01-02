@@ -48,7 +48,7 @@ const navigation = [
 
 <svelte:head>
 	<title>Baton</title>
-	<meta name="description" content="Baton orchestrates AI agents." />
+	<meta name="description" content="Baton is a Software Factory Runtime: define your development process in YAML and run it with AI agents, automated checks and human decisions." />
 </svelte:head>
 
 {#if data.project.status === "unavailable"}
@@ -86,7 +86,7 @@ const navigation = [
 					</a>
 				{/each}
 			</nav>
-			<div class="sidebar-bottom"><a href="/settings" aria-current={page.url.pathname.startsWith("/settings") ? "page" : undefined}><Settings2 size={17} /><span>Settings</span></a><div class="sidebar-footnote">AI workflow orchestration{data.version ? ` · v${data.version}` : ""}</div></div>
+			<div class="sidebar-bottom"><a href="/settings" aria-current={page.url.pathname.startsWith("/settings") ? "page" : undefined}><Settings2 size={17} /><span>Settings</span></a><div class="sidebar-footnote">Software Factory Runtime{data.version ? ` · v${data.version}` : ""}</div></div>
 		</aside>
 		<div class="workspace">
 			<header class="mobile-header"><a class="brand" href="/"><span class="brand-mark"><GitBranch size={18} /></span>Baton</a><span class="mobile-project-name" title={data.project.name}>{data.project.name}{data.version ? ` · v${data.version}` : ""}</span></header>

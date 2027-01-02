@@ -876,6 +876,63 @@ async fn demo_pipeline_runs_in_temporary_workspace() {
 }
 
 #[tokio::test]
+async fn launch_demo_routes_a_failed_check_to_build_and_waits_for_approval() {
+    let f = Fixture::new();
+    let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/launch-demo");
+    for directory in ["agents", "pipelines"] {
+        let target = f.path.join(".baton").join(directory);
+        std::fs::remove_dir_all(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        for entry in std::fs::read_dir(demo.join(".baton").join(directory)).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+        }
+    }
+    for script in ["check.sh", "slugify.sh"] {
+        std::fs::copy(demo.join(script), f.path.join(script)).unwrap();
+    }
+    let app = f.app();
+    let execute = |run: &Value| json!({"command":"execute", "id":run["id"]});
+
+    let start = f.start(&app, 12, json!([])).await;
+    assert_eq!(start["currentStep"], "check");
+    let failed = f.call(&app, execute(&start)).await.unwrap();
+    assert_eq!(failed["steps"][0]["outcome"], "failed");
+    assert_eq!(failed["currentStep"], "build");
+
+    std::fs::write(
+        f.path.join("slugify.sh"),
+        "printf '%s\\n' \"$1\" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9][^a-z0-9]*/-/g; s/^-//; s/-$//'\n",
+    )
+    .unwrap();
+    let built = f.submit(&app, &failed, "completed").await.unwrap();
+    assert_eq!(built["currentStep"], "check");
+    let passed = f.call(&app, execute(&built)).await.unwrap();
+    assert_eq!(passed["steps"][2]["outcome"], "completed");
+    assert_eq!(passed["currentStep"], "review");
+    let reviewed = f.submit(&app, &passed, "completed").await.unwrap();
+    assert_eq!(reviewed["status"], "waitingHuman");
+    assert_eq!(reviewed["currentStep"], "approval");
+    let approved = f.respond_with(&app, &reviewed, "approved").await.unwrap();
+    assert_eq!(approved["currentStep"], "commit");
+}
+
+#[test]
+fn readme_shows_an_excerpt_of_the_launch_demo_pipeline() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let readme = std::fs::read_to_string(repo.join("Readme.md")).unwrap();
+    let excerpt = readme
+        .split_once("```yaml\n")
+        .and_then(|(_, rest)| rest.split_once("```"))
+        .unwrap()
+        .0;
+    let pipeline =
+        std::fs::read_to_string(repo.join("examples/launch-demo/.baton/pipelines/launch-demo.yml"))
+            .unwrap();
+    assert!(pipeline.contains(excerpt));
+}
+
+#[tokio::test]
 async fn external_step_limit_counts_submissions_and_next_reads_are_idempotent() {
     let f = Fixture::new();
     let mut config = common::read_config(&f.path);
